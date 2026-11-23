@@ -1,0 +1,19 @@
+# dsh-usage-quota bundle patch.
+#
+# One insert mounts the Host half; the package's `dsh.client` declaration is
+# what pulls the browser half into the boot graph. The row id is what a
+# profile's own cordis.patch.yml targets to disable the plugin:
+#
+#   - id: usage-quota
+#     disabled: true
+#
+# Optional row config:
+#
+#   - id: usage-quota
+#     config:
+#       dataDir: 'D:/somewhere/else'   # override the per-user data directory
+#
+- insert:
+    - id: usage-quota
+      name: 'dsh-usage-quota'
+      config: {}
