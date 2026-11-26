@@ -17,6 +17,21 @@
  *   declared purpose as 'aux'. Ordinary loop calls (no purpose) pass through
  *   untouched because the log fold already covers them.
  *
+ * Session lineage & stats (see docs/spec/requirements.md): session headers
+ * contribute parentSession/origin/delegationDepth/agentPreset to meta rows,
+ * and turn/start, step/start, tool/call events roll per-session counters into
+ * the same rows. The snapshot API accepts an optional half-open [from, to)
+ * range filter and always adds sessionTree (self + descendant totals) and
+ * sessions[].stats beside the legacy fields — all additive, LEDGER_VERSION 1.
+ * Dimension rows carry a tokens total, kpi.range adds tokens/hitRate in range
+ * mode, and a per-day heatmap follows the range filter (trailing twelve months
+ * when unbounded) with its exact window announced as heatmapWindow
+ * {from, to, clamped} so the client can lay the grid out precisely. The heatmap
+ * also accepts its own optional half-open window via hfrom/hto (same parsing
+ * rules, 371-day cap, inverted requests collapse to zero width): when either
+ * bound is present the heatmap — and only the heatmap — follows it instead of
+ * from/to, so the chart can zoom without re-scoping every other snapshot block.
+ *
  * Token semantics, verified against this installation's session logs and
  * matching @deepseek-ai/dsh-token-meter and the dsh-usage-stat plugin:
  *   usage.inputTokens is the UNCACHED prompt share (cache is NOT included);
@@ -85,6 +100,11 @@ function usageDeltas(usage) {
   }
 }
 
+/**
+ * Empty bucket: six additive counters only. `firstTime`/`lastTime` are lazy —
+ * they appear on the first addToBucket and an empty bucket never carries them
+ * (the client shows "no data" from their absence, not from a 0 timestamp).
+ */
 function newBucket() {
   return { requests: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 }
 }
@@ -96,6 +116,24 @@ function addToBucket(bucket, line) {
   bucket.cacheWrite += line.cacheWrite
   bucket.output += line.output
   bucket.reasoning += line.reasoning
+  // Range-scoped span of the lines folded into this bucket (epoch ms): the
+  // earliest/latest line.time, so a narrower scope narrows the span with it.
+  if (bucket.firstTime === undefined || line.time < bucket.firstTime) bucket.firstTime = line.time
+  if (bucket.lastTime === undefined || line.time > bucket.lastTime) bucket.lastTime = line.time
+}
+
+/** Total token volume of one bucket (input + output + all cache + reasoning). */
+function tokensOf(bucket) {
+  return bucket.input + bucket.output + bucket.cacheRead + bucket.cacheWrite + bucket.reasoning
+}
+
+/**
+ * Cache hit rate per the README convention (cacheHit / (input + cacheHit)),
+ * null when nothing was prompt-fed inside the bucket.
+ */
+function hitRateOf(bucket) {
+  const prompt = bucket.input + bucket.cacheRead
+  return prompt > 0 ? bucket.cacheRead / prompt : null
 }
 
 function finite(value) {
@@ -107,11 +145,25 @@ function finite(value) {
   return undefined
 }
 
-/** @param {unknown} value an ISO timestamp. @returns {number|undefined} epoch ms. */
-function instant(value) {
+/**
+ * @param {unknown} value an ISO timestamp or a numeric epoch (seconds or ms).
+ * @returns {number|undefined} epoch ms.
+ */
+export function instant(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    // Numeric epoch: seconds below 1e11, milliseconds above (DEF-5).
+    return Math.abs(value) < 1e11 ? value * 1000 : value
+  }
   if (typeof value !== 'string' || value === '') return undefined
   const at = Date.parse(value)
-  return Number.isNaN(at) ? undefined : at
+  if (!Number.isNaN(at)) return at
+  // Stringified epoch ('1763946000' / '1763946000000'): Date.parse gives NaN,
+  // so fall back to the same magnitude-based conversion.
+  const epoch = Number(value.trim())
+  if (value.trim() !== '' && Number.isFinite(epoch)) {
+    return Math.abs(epoch) < 1e11 ? epoch * 1000 : epoch
+  }
+  return undefined
 }
 
 /**
@@ -170,6 +222,14 @@ export async function apply(ctx, config) {
    * by it, so the next run's backfill can never re-fold them.
    */
   const lastSeq = new Map()
+  /**
+   * Replay-time copy of lastSeq: the seq coverage proven by on-disk usage
+   * lines. The backfill lower bound must respect it (a segment persisted by
+   * a previous run is never re-folded), but a live fold from THIS run sits
+   * at/above the live floor and must not raise that bound — otherwise a
+   * history gap below the first live event would be skipped forever (DEF-1).
+   */
+  const ledgerLastSeq = new Map()
   /** Per-session first seq folded live; history backfill stays below it. */
   const liveFloor = new Map()
   /** Fold watermark shared by the live and history channels. */
@@ -188,19 +248,72 @@ export async function apply(ctx, config) {
   // Ledger replay & append
   // -------------------------------------------------------------------------
 
+  /**
+   * Pick the session-stat counters out of an untrusted ledger payload:
+   * only finite, non-negative numbers survive (contract §7.2, t1 §4.1).
+   */
+  const sanitizeStats = (raw) => {
+    const stats = {}
+    for (const key of ['turns', 'steps', 'toolCalls', 'firstEventAt', 'lastEventAt']) {
+      const value = raw?.[key]
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) stats[key] = value
+    }
+    return stats
+  }
+
   const applyMeta = (line) => {
-    const meta = sessions.get(line.sessionId) ?? { id: line.sessionId, title: '', cwd: '', createdAt: undefined, lastActive: 0 }
+    const meta = sessions.get(line.sessionId) ?? {
+      id: line.sessionId, title: '', cwd: '', createdAt: undefined, lastActive: 0, parentSession: null,
+    }
     if (typeof line.title === 'string' && line.title !== '') meta.title = line.title
     if (typeof line.cwd === 'string' && line.cwd !== '') meta.cwd = line.cwd
     if (typeof line.createdAt === 'number') meta.createdAt = line.createdAt
     if (typeof line.lastActive === 'number' && line.lastActive > meta.lastActive) meta.lastActive = line.lastActive
+    // Lineage + rolling stats are additive columns: old meta lines simply lack
+    // them and every field applies only when present (t1 §4.1 双向兼容).
+    if (typeof line.parentSession === 'string') meta.parentSession = line.parentSession
+    if (typeof line.origin === 'string') meta.origin = line.origin
+    if (typeof line.delegationDepth === 'number' && Number.isFinite(line.delegationDepth)) meta.delegationDepth = line.delegationDepth
+    if (typeof line.agentPreset === 'string') meta.agentPreset = line.agentPreset
+    if (line.stats !== null && typeof line.stats === 'object' && !Array.isArray(line.stats)) meta.stats = sanitizeStats(line.stats)
+    // Stats watermark: additive column, old rows lack it (default -1). Applied
+    // monotonically so a stale or reordered meta line can never regress it;
+    // the replayed value doubles as the persist baseline, so a remounted
+    // session with no new events is not rewritten at disposal.
+    if (typeof line.statsSeq === 'number' && Number.isFinite(line.statsSeq) && line.statsSeq >= 0) {
+      meta.statsSeq = Math.max(meta.statsSeq ?? -1, Math.floor(line.statsSeq))
+      statsPersistedSeq.set(line.sessionId, meta.statsSeq)
+    }
     sessions.set(line.sessionId, meta)
   }
 
   /** Persist a metadata line (best-effort; never breaks the live fold). */
   const persistMeta = (meta) => {
-    void writer.append({ meta: true, sessionId: meta.id, title: meta.title, cwd: meta.cwd, createdAt: meta.createdAt, lastActive: meta.lastActive })
+    const line = { meta: true, sessionId: meta.id, title: meta.title, cwd: meta.cwd, createdAt: meta.createdAt, lastActive: meta.lastActive }
+    if (typeof meta.parentSession === 'string') line.parentSession = meta.parentSession
+    if (typeof meta.origin === 'string') line.origin = meta.origin
+    if (typeof meta.delegationDepth === 'number') line.delegationDepth = meta.delegationDepth
+    if (typeof meta.agentPreset === 'string') line.agentPreset = meta.agentPreset
+    if (meta.stats !== undefined) line.stats = meta.stats
+    if (typeof meta.statsSeq === 'number') line.statsSeq = meta.statsSeq
+    void writer.append(line)
       .catch((error) => warn(`ledger meta append failed: ${error.message}`))
+  }
+
+  /** Copy the lineage fields out of a session header; true when anything changed. */
+  const adoptLineage = (meta, header) => {
+    let changed = false
+    if (typeof header?.parentSession === 'string' && meta.parentSession !== header.parentSession) {
+      meta.parentSession = header.parentSession
+      changed = true
+    }
+    if (typeof header?.origin === 'string' && meta.origin !== header.origin) { meta.origin = header.origin; changed = true }
+    if (typeof header?.delegationDepth === 'number' && Number.isFinite(header.delegationDepth) && meta.delegationDepth !== header.delegationDepth) {
+      meta.delegationDepth = header.delegationDepth
+      changed = true
+    }
+    if (typeof header?.agentPreset === 'string' && meta.agentPreset !== header.agentPreset) { meta.agentPreset = header.agentPreset; changed = true }
+    return changed
   }
 
   const adoptMeta = (id, header, persist) => {
@@ -211,9 +324,60 @@ export async function apply(ctx, config) {
       cwd: typeof header?.cwd === 'string' ? header.cwd : '',
       createdAt: typeof header?.createdAt === 'number' ? header.createdAt : undefined,
       lastActive: typeof header?.createdAt === 'number' ? header.createdAt : 0,
+      parentSession: null,
     }
+    adoptLineage(meta, header)
     sessions.set(id, meta)
     if (persist) persistMeta(meta)
+  }
+
+  /**
+   * Rolling per-session statistics (contract §5.2): turns = turn/start count,
+   * steps = step/start count, toolCalls = tool/call count, and the first/last
+   * event timestamps every event rolls forward. The stats channel keeps its
+   * own watermark — meta.statsSeq, the highest event seq counted, persisted as
+   * an additive meta column — so it never double-counts what a previous run
+   * already persisted even when the usage fold watermark differs (usage lines
+   * and meta rows throttle independently). `persist` throttles the meta line
+   * to one per session per 5 s so a busy session cannot inflate the ledger
+   * (t1 risk R5); counters themselves always advance in memory.
+   */
+  const STATS_PERSIST_GAP_MS = 5000
+  const statsPersistedAt = new Map()
+  const statsPersistedSeq = new Map()
+  /** Persist one meta row and remember the stats watermark it carries. */
+  const persistStats = (meta) => {
+    statsPersistedAt.set(meta.id, Date.now())
+    if (typeof meta.statsSeq === 'number') statsPersistedSeq.set(meta.id, meta.statsSeq)
+    persistMeta(meta)
+  }
+  const bumpStats = (sid, event, persist) => {
+    const meta = sessions.get(sid)
+    if (meta === undefined) return false
+    if (!Number.isSafeInteger(event.seq) || event.seq < 0) return false
+    if (event.seq <= (meta.statsSeq ?? -1)) return false
+    const countsTurn = event.type === 'turn/start'
+    const countsStep = event.type === 'step/start'
+    const countsCall = event.type === 'tool/call'
+    const time = typeof event.time === 'number' && Number.isFinite(event.time) ? event.time : undefined
+    if (!countsTurn && !countsStep && !countsCall && time === undefined) return false
+    let stats = meta.stats
+    if (stats === undefined) stats = meta.stats = {}
+    if (countsTurn) stats.turns = (stats.turns ?? 0) + 1
+    if (countsStep) stats.steps = (stats.steps ?? 0) + 1
+    if (countsCall) stats.toolCalls = (stats.toolCalls ?? 0) + 1
+    if (time !== undefined) {
+      if (stats.firstEventAt === undefined || time < stats.firstEventAt) stats.firstEventAt = time
+      if (stats.lastEventAt === undefined || time > stats.lastEventAt) stats.lastEventAt = time
+    }
+    // The watermark only advances past events that actually carried something
+    // to count; skipped (counter-less, time-less) events stay below it.
+    meta.statsSeq = event.seq
+    if (!persist) return true
+    const now = Date.now()
+    if (now - (statsPersistedAt.get(sid) ?? 0) < STATS_PERSIST_GAP_MS) return true
+    persistStats(meta)
+    return true
   }
 
   const applyLine = (line, persist) => {
@@ -245,6 +409,7 @@ export async function apply(ctx, config) {
     })
     for (const [id, seq] of loaded.histSeq) histSeq.set(id, seq)
     for (const [id, seq] of loaded.lastSeq) lastSeq.set(id, seq)
+    for (const [id, seq] of loaded.lastSeq) ledgerLastSeq.set(id, seq)
     if (loaded.skipped > 0) warn(`ignored ${loaded.skipped} unreadable ledger line(s)`)
   } catch (error) {
     warn(`ledger unreadable, starting empty: ${error.message}`)
@@ -257,6 +422,10 @@ export async function apply(ctx, config) {
   const onEvent = (session, event) => {
     adoptMeta(session.id, session.header, true)
     if (!liveFloor.has(session.id)) liveFloor.set(session.id, event.seq)
+    // Stats guard on their own persisted watermark (meta.statsSeq), not on the
+    // usage fold watermark: an event counted by a previous run (even one whose
+    // usage line was never persisted) is never counted twice.
+    bumpStats(session.id, event, true)
     if (event.type === 'session/title') {
       const title = event.data?.title
       const meta = sessions.get(session.id)
@@ -287,7 +456,15 @@ export async function apply(ctx, config) {
   ctx.effect(() => ctx.on('session/event', onEvent), 'usage-quota: live fold')
   // Disposal must actually drain the append queue: a remount that replays the
   // ledger before the previous mount's writes landed would re-fold the tail.
-  ctx.effect(() => async () => { await writer.flush().catch(() => {}) }, 'usage-quota: ledger flush')
+  // It also lands one final meta row per session whose stats moved since the
+  // last throttled persist (at most one line per session, negligible), so the
+  // persisted statsSeq watermark always matches the counted state.
+  ctx.effect(() => async () => {
+    for (const meta of sessions.values()) {
+      if (meta.stats !== undefined && meta.statsSeq !== statsPersistedSeq.get(meta.id)) persistMeta(meta)
+    }
+    await writer.flush().catch(() => {})
+  }, 'usage-quota: ledger flush')
 
   // Auxiliary usage that bypasses the step log (session titles, failed
   // compactions, other purpose-tagged calls). Lines ride the session's history
@@ -363,7 +540,14 @@ export async function apply(ctx, config) {
     return resolved
   }
 
-  const aggregate = () => {
+  /**
+   * Aggregate one line scope into dimension buckets. `kpiToday`/`kpiTotal`
+   * always measure the full ledger so the legacy KPI cards keep their meaning
+   * under any range filter (contract §6.2, t1 risk R8); only the dimensions
+   * narrow to the scope.
+   */
+  const aggregate = (scopeLines) => {
+    const scope = scopeLines ?? lines
     const today = dayKey(Date.now())
     const kpiToday = newBucket()
     const kpiTotal = newBucket()
@@ -371,8 +555,10 @@ export async function apply(ctx, config) {
     const subs = { day: new Map(), month: new Map(), model: new Map(), provider: new Map(), session: new Map() }
     for (const line of lines) {
       addToBucket(kpiTotal, line)
+      if (dayKey(line.time) === today) addToBucket(kpiToday, line)
+    }
+    for (const line of scope) {
       const lineDay = dayKey(line.time)
-      if (lineDay === today) addToBucket(kpiToday, line)
       const provider = displayProvider(line)
       const keys = { day: lineDay, month: monthKey(line.time), model: line.model, provider, session: line.sessionId }
       for (const dim of Object.keys(dims)) {
@@ -391,6 +577,7 @@ export async function apply(ctx, config) {
     const rowOf = (key, bucket, subMap, label) => ({
       key,
       label,
+      tokens: tokensOf(bucket),
       ...bucket,
       models: [...subMap.entries()]
         .map(([subKey, subBucket]) => ({ key: subKey, label: subKey, ...subBucket }))
@@ -408,12 +595,291 @@ export async function apply(ctx, config) {
     return { kpiToday, kpiTotal, dimensions }
   }
 
-  const buildSnapshot = () => {
-    const { kpiToday, kpiTotal, dimensions } = aggregate()
+  /**
+   * Session lineage tree (contract §4.2): every known session becomes a node
+   * (self = its usage inside the scope); total = self + all descendants, and
+   * only roots (no resolvable parent) sit at the top level. Parent chains are
+   * followed child -> parent with a revisit set, so a cycle is cut at the
+   * revisiting node and a dangling parentSession degrades that node to a
+   * root — the tree can never crash or double-count on a corrupt chain
+   * (t1 risks R2/R3; depth comes from the resolved tree, not delegationDepth).
+   */
+  const buildSessionTree = (scopeLines) => {
+    const selfOf = new Map()
+    for (const line of scopeLines) {
+      let bucket = selfOf.get(line.sessionId)
+      if (bucket === undefined) { bucket = newBucket(); selfOf.set(line.sessionId, bucket) }
+      addToBucket(bucket, line)
+    }
+    const nodeOf = new Map()
+    const nodeFor = (id) => {
+      let node = nodeOf.get(id)
+      if (node === undefined) {
+        const meta = sessions.get(id)
+        node = {
+          sessionId: id,
+          title: typeof meta?.title === 'string' ? meta.title : '',
+          parentSession: typeof meta?.parentSession === 'string' ? meta.parentSession : null,
+          depth: 0,
+          self: selfOf.get(id) ?? newBucket(),
+          children: [],
+          total: newBucket(),
+        }
+        nodeOf.set(id, node)
+      }
+      return node
+    }
+    for (const id of sessions.keys()) nodeFor(id)
+    for (const id of selfOf.keys()) nodeFor(id)
+    const rootOf = new Map()
+    const resolveRoot = (id) => {
+      const known = rootOf.get(id)
+      if (known !== undefined) return known
+      const seen = new Set([id])
+      let cursor = id
+      let cyclic = false
+      for (;;) {
+        const parent = nodeOf.get(cursor).parentSession
+        if (typeof parent !== 'string' || !nodeOf.has(parent)) break
+        if (seen.has(parent)) { cyclic = true; break }
+        seen.add(parent)
+        cursor = parent
+      }
+      // A revisit cuts the chain: the whole ring degrades to its
+      // deterministically smallest member, so every node of the cycle resolves
+      // to the SAME root and can never attach to each other (contract §4.2,
+      // t1 risk R2); a dangling parent resolves to the chain top.
+      const root = cyclic ? [...seen].reduce((smallest, member) => (member < smallest ? member : smallest)) : cursor
+      for (const member of seen) rootOf.set(member, root)
+      return root
+    }
+    const childMap = new Map()
+    for (const id of nodeOf.keys()) {
+      const root = resolveRoot(id)
+      if (root === id) continue
+      const parent = nodeOf.get(id).parentSession
+      let list = childMap.get(parent)
+      if (list === undefined) { list = []; childMap.set(parent, list) }
+      list.push(id)
+    }
+    const totals = new Map()
+    const totalOf = (id, visiting) => {
+      const cached = totals.get(id)
+      if (cached !== undefined) return cached
+      const node = nodeOf.get(id)
+      // Cycle cut: answer self without caching so a corrupt ring still sums.
+      if (visiting.has(id)) return { ...node.self }
+      visiting.add(id)
+      const total = { ...node.self }
+      for (const child of childMap.get(id) ?? []) {
+        const childTotal = totalOf(child, visiting)
+        total.requests += childTotal.requests
+        total.input += childTotal.input
+        total.cacheRead += childTotal.cacheRead
+        total.cacheWrite += childTotal.cacheWrite
+        total.output += childTotal.output
+        total.reasoning += childTotal.reasoning
+        // The time span is a case of min/max, not a sum: a subtree total starts
+        // at the earliest and ends at the latest line of any node in it.
+        if (childTotal.firstTime !== undefined
+          && (total.firstTime === undefined || childTotal.firstTime < total.firstTime)) {
+          total.firstTime = childTotal.firstTime
+        }
+        if (childTotal.lastTime !== undefined
+          && (total.lastTime === undefined || childTotal.lastTime > total.lastTime)) {
+          total.lastTime = childTotal.lastTime
+        }
+      }
+      visiting.delete(id)
+      totals.set(id, total)
+      return total
+    }
+    const setDepth = (id, depth, visiting) => {
+      nodeOf.get(id).depth = depth
+      if (visiting.has(id)) return
+      visiting.add(id)
+      for (const child of childMap.get(id) ?? []) setDepth(child, depth + 1, visiting)
+      visiting.delete(id)
+    }
+    const roots = []
+    for (const id of nodeOf.keys()) {
+      const node = nodeOf.get(id)
+      node.total = totalOf(id, new Set())
+      if (resolveRoot(id) !== id) {
+        nodeOf.get(node.parentSession).children.push(node)
+        continue
+      }
+      setDepth(id, 0, new Set())
+      roots.push(node)
+    }
+    return roots
+  }
+
+  /**
+   * Serialize one session for the snapshot (contract §7.2): lineage fields and
+   * the rolling stats object, with steps derived from the full ledger, never
+   * the range scope (lifetime count, consistent with the persisted counters)
+   * when no persisted counter exists (exact historical replay, §5.2), and
+   * durationMs = lastEventAt - firstEventAt, falling back to the idle-inclusive
+   * lastActive - createdAt approximation for legacy sessions.
+   */
+  const serializeSession = (meta, stepCount) => {
+    const out = {
+      id: meta.id,
+      title: meta.title,
+      cwd: meta.cwd,
+      createdAt: meta.createdAt,
+      lastActive: meta.lastActive,
+      parentSession: typeof meta.parentSession === 'string' ? meta.parentSession : null,
+    }
+    if (meta.origin !== undefined) out.origin = meta.origin
+    if (meta.delegationDepth !== undefined) out.delegationDepth = meta.delegationDepth
+    if (meta.agentPreset !== undefined) out.agentPreset = meta.agentPreset
+    const stats = meta.stats !== undefined ? { ...meta.stats } : {}
+    if (stats.steps === undefined && stepCount !== undefined) stats.steps = stepCount
+    if (Object.keys(stats).length > 0) {
+      let durationMs
+      if (stats.firstEventAt !== undefined && stats.lastEventAt !== undefined && stats.lastEventAt >= stats.firstEventAt) {
+        durationMs = stats.lastEventAt - stats.firstEventAt
+      } else if (typeof meta.createdAt === 'number' && typeof meta.lastActive === 'number' && meta.lastActive >= meta.createdAt) {
+        durationMs = meta.lastActive - meta.createdAt
+      }
+      if (durationMs !== undefined) stats.durationMs = durationMs
+      out.stats = stats
+    }
+    return out
+  }
+
+  /**
+   * Half-open [from, to) range for one snapshot request (contract §7.1):
+   * invalid values (non-numeric, negative, NaN) fall back to unbounded, and
+   * from >= to simply filters everything out — never an error.
+   *
+   * `hfrom`/`hto` are the heatmap's own window bounds and follow exactly the
+   * same parsing rules; they never scope any other snapshot block.
+   */
+  const rangeBound = (raw) => {
+    // Blank (or whitespace-only) values mean "not passed": Number('') === 0
+    // would otherwise turn an empty from/to into the epoch.
+    if (raw === null || String(raw).trim() === '') return undefined
+    const value = Number(raw)
+    return Number.isFinite(value) && value >= 0 ? value : undefined
+  }
+  const parseRange = (request) => {
+    const range = { from: undefined, to: undefined, hfrom: undefined, hto: undefined }
+    try {
+      const params = new URL(request.url).searchParams
+      range.from = rangeBound(params.get('from'))
+      range.to = rangeBound(params.get('to'))
+      range.hfrom = rangeBound(params.get('hfrom'))
+      range.hto = rangeBound(params.get('hto'))
+    } catch { /* no request object: unbounded, same as a parameterless GET */ }
+    return range
+  }
+
+  /**
+   * The heatmap's own half-open window request: `{from: hfrom, to: hto}` as
+   * soon as one of the two is a valid bound, otherwise undefined so the heatmap
+   * falls back to the top-bar from/to (and then to the trailing 12 months).
+   * This is what makes the heatmap independent of the top-bar filter: kpi,
+   * dimensions, recent, counts and sessionTree keep following from/to only.
+   */
+  const heatRangeOf = (range) => {
+    const from = range?.hfrom
+    const to = range?.hto
+    return from === undefined && to === undefined ? undefined : { from, to }
+  }
+
+  /**
+   * Half-open [from, to) window (epoch ms) the per-day heatmap series covers,
+   * announced to the client as snapshot.heatmapWindow so it can lay out the
+   * grid without guessing. `range` here is the heatmap's own request (see
+   * heatRangeOf — either hfrom/hto or the top-bar from/to):
+   * - unbounded request: unchanged trailing 12 calendar months, i.e.
+   *   [first day of 11 months ago, tomorrow 00:00) — still the full window;
+   * - ranged request: [range.from ?? (to minus 12 months), min(range.to ?? tomorrow, tomorrow))
+   *   so the heatmap follows the range it was given, never covering future days;
+   * - any window longer than 371 days is cut to its most recent 371 days and
+   *   flagged clamped (the client still gets a bounded number of day cells);
+   *   an inverted request (from > to after the tomorrow clamp) collapses to a
+   *   zero-width window at `to` — an empty series, never a negative span.
+   */
+  const HEATMAP_MAX_SPAN = 371 * 86400e3
+  const shiftMonths = (time, months) => {
+    const date = new Date(time)
+    return new Date(date.getFullYear(), date.getMonth() + months, date.getDate()).getTime()
+  }
+  const heatmapWindowOf = (now, range) => {
+    const today = new Date(now)
+    const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+    const from = range?.from
+    const to = range?.to
+    if (from === undefined && to === undefined) {
+      return { from: new Date(today.getFullYear(), today.getMonth() - 11, 1).getTime(), to: tomorrow, clamped: false }
+    }
+    const end = Math.min(to ?? tomorrow, tomorrow)
+    let start = from ?? shiftMonths(end, -12)
+    let clamped = false
+    if (start < end - HEATMAP_MAX_SPAN) {
+      start = end - HEATMAP_MAX_SPAN
+      clamped = true
+    }
+    if (start > end) start = end
+    return { from: start, to: end, clamped }
+  }
+
+  /**
+   * Per-day totals for the contribution-style heatmap:
+   * [{d, tokens, requests, cacheRead}] bucketed by local calendar day — the
+   * same dayKey convention as dimensions.day — over the heatmapWindow of this
+   * request. Zero days are left to the client to pad (the window metadata
+   * tells it exactly which days to pad).
+   */
+  const buildHeatmap = (now, range, heatmapWindow = heatmapWindowOf(now, range)) => {
+    const days = new Map()
+    for (const line of lines) {
+      if (line.time < heatmapWindow.from || line.time >= heatmapWindow.to) continue
+      const key = dayKey(line.time)
+      let day = days.get(key)
+      if (day === undefined) { day = { d: key, tokens: 0, requests: 0, cacheRead: 0 }; days.set(key, day) }
+      day.tokens += tokensOf(line)
+      day.requests += line.requests
+      day.cacheRead += line.cacheRead
+    }
+    return [...days.values()].sort((left, right) => (left.d < right.d ? -1 : left.d > right.d ? 1 : 0))
+  }
+
+  const buildSnapshot = (range) => {
+    const now = Date.now()
+    const from = range?.from
+    const to = range?.to
+    const ranged = from !== undefined || to !== undefined
+    const scopeLines = ranged
+      ? lines.filter((line) => (from === undefined || line.time >= from) && (to === undefined || line.time < to))
+      : lines
+    const { kpiToday, kpiTotal, dimensions } = aggregate(scopeLines)
+    // Range mode only (unchanged: null when unbounded), with the total-token
+    // volume and the README hit rate beside the raw bucket fields.
+    let kpiRange = null
+    if (ranged) {
+      kpiRange = newBucket()
+      for (const line of scopeLines) addToBucket(kpiRange, line)
+      kpiRange.tokens = tokensOf(kpiRange)
+      kpiRange.hitRate = hitRateOf(kpiRange)
+    }
+    // Steps are derived from the FULL ledger, never the range scope: the
+    // persisted counters they backfill are lifetime counts (contract §5.2),
+    // and mixing a range-scoped derivation with lifetime stats would show
+    // inconsistent rows under a time filter.
+    const stepCounts = new Map()
+    for (const line of lines) {
+      if (line.kind !== 'step') continue
+      stepCounts.set(line.sessionId, (stepCounts.get(line.sessionId) ?? 0) + 1)
+    }
     const recent = []
-    const start = Math.max(0, lines.length - 60)
-    for (let index = lines.length - 1; index >= start; index -= 1) {
-      const line = lines[index]
+    const start = Math.max(0, scopeLines.length - 60)
+    for (let index = scopeLines.length - 1; index >= start; index -= 1) {
+      const line = scopeLines[index]
       const meta = sessions.get(line.sessionId)
       recent.push({
         time: line.time, kind: line.kind, provider: displayProvider(line), model: line.model,
@@ -437,21 +903,29 @@ export async function apply(ctx, config) {
     }
     let firstTime
     let lastTime
-    for (const line of lines) {
+    for (const line of scopeLines) {
       if (firstTime === undefined || line.time < firstTime) firstTime = line.time
       if (lastTime === undefined || line.time > lastTime) lastTime = line.time
     }
+    // The heatmap follows its own window when the request carries hfrom/hto,
+    // else the top-bar from/to, else the trailing 12 months. Everything above
+    // (kpi/dimensions/recent/counts/sessionTree) is scoped by from/to only.
+    const heatRange = heatRangeOf(range) ?? range
+    const heatmapWindow = heatmapWindowOf(now, heatRange)
     return {
-      generatedAt: Date.now(),
+      generatedAt: now,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       dataDir,
-      counts: { lines: lines.length, sessions: sessions.size, firstTime, lastTime },
+      counts: { lines: scopeLines.length, sessions: sessions.size, firstTime, lastTime },
       providers: (ctx.get('llm')?.listProviders?.() ?? []).map((p) => ({ id: p.id, name: p.name })),
-      kpi: { today: kpiToday, total: kpiTotal },
+      kpi: { today: kpiToday, total: kpiTotal, range: kpiRange },
+      heatmap: buildHeatmap(now, heatRange, heatmapWindow),
+      heatmapWindow,
       pressure,
       dimensions,
       recent,
-      sessions: [...sessions.values()],
+      sessionTree: buildSessionTree(scopeLines),
+      sessions: [...sessions.values()].map((meta) => serializeSession(meta, stepCounts.get(meta.id))),
       warnings: warnings.slice(),
     }
   }
@@ -616,6 +1090,23 @@ export async function apply(ctx, config) {
    * 5h/7d are rolling windows (reset = earliest request inside + span, or
    * "not started" when empty); month is the fixed local calendar month.
    */
+  /** Sum one provider's ledger lines inside an arbitrary half-open interval. */
+  const intervalStats = (providerId, start, end) => {
+    let tokens = 0
+    let requests = 0
+    let earliest
+    for (const line of lines) {
+      // Provider ids are the display-inferred ones (DEF-4), matching the
+      // aggregation table and the quota card set.
+      if (displayProvider(line) !== providerId) continue
+      if (line.time < start || line.time >= end) continue
+      tokens += line.input + line.output + line.cacheRead + line.cacheWrite + line.reasoning
+      requests += line.requests
+      if (earliest === undefined || line.time < earliest) earliest = line.time
+    }
+    return { tokens, requests, earliest }
+  }
+
   const localWindowStats = (providerId, now, windowId) => {
     let start
     let end
@@ -631,26 +1122,17 @@ export async function apply(ctx, config) {
       end = new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime()
       kind = 'fixed'
     }
-    let tokens = 0
-    let requests = 0
-    let earliest
-    for (const line of lines) {
-      if (line.provider !== providerId) continue
-      if (line.time < start || line.time >= end) continue
-      tokens += line.input + line.output + line.cacheRead + line.cacheWrite + line.reasoning
-      requests += line.requests
-      if (earliest === undefined || line.time < earliest) earliest = line.time
-    }
+    const stats = intervalStats(providerId, start, end)
     let resetAt
     let resetSource
     if (kind === 'rolling') {
-      resetAt = earliest === undefined ? undefined : earliest + (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
-      resetSource = earliest === undefined ? 'none' : 'local-rolling'
+      resetAt = stats.earliest === undefined ? undefined : stats.earliest + (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
+      resetSource = stats.earliest === undefined ? 'none' : 'local-rolling'
     } else {
       resetAt = end
       resetSource = 'local-fixed'
     }
-    return { tokens, requests, earliest, kind, resetAt, resetSource }
+    return { ...stats, kind, resetAt, resetSource }
   }
 
   const buildWindow = (providerId, windowId, now, officialEntry) => {
@@ -673,17 +1155,41 @@ export async function apply(ctx, config) {
     }
     const manual = pluginConfig.providers?.[providerId]?.windows?.[windowId]
     if (manual !== undefined && Number.isFinite(manual.limit) && manual.limit > 0) {
-      const used = local.tokens
-      const kind = manual.kind === 'rolling' ? 'rolling' : 'fixed'
+      const kind = manual.kind === 'rolling' ? 'rolling' : manual.kind === 'fixed' ? 'fixed' : undefined
+      const manualReset = Number.isFinite(manual.resetAt) && manual.resetAt > 0
+      let used = local.tokens
+      let localTokens = local.tokens
+      let localRequests = local.requests
+      let localSince = local.earliest
+      let resetAt = manualReset ? manual.resetAt : local.resetAt
+      let resetSource = manualReset ? 'manual' : local.resetSource
+      if (kind === 'fixed' && windowId !== 'month' && manualReset) {
+        // A fixed 5h/7d window recurs every `span`, anchored at the configured
+        // reset moment: measure the current anchored window (not the rolling
+        // span) so the ratio reflects the fixed period (DEF-2). The displayed
+        // reset is the NEXT reset of the anchored cadence.
+        const span = windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS
+        const start = manual.resetAt + Math.floor((now - manual.resetAt) / span) * span
+        const stats = intervalStats(providerId, start, start + span)
+        used = stats.tokens
+        localTokens = stats.tokens
+        localRequests = stats.requests
+        localSince = stats.earliest
+        resetAt = start + span
+        resetSource = 'manual'
+      }
       return {
         ...base,
+        localTokens,
+        localRequests,
+        localSince,
         windowKind: kind,
         ratio: used / manual.limit,
         limitSource: 'manual',
         limitTokens: manual.limit,
         remainingTokens: Math.max(manual.limit - used, 0),
-        resetAt: Number.isFinite(manual.resetAt) && manual.resetAt > 0 ? manual.resetAt : local.resetAt,
-        resetSource: Number.isFinite(manual.resetAt) && manual.resetAt > 0 ? 'manual' : local.resetSource,
+        resetAt,
+        resetSource,
         exceeded: used >= manual.limit,
       }
     }
@@ -702,9 +1208,12 @@ export async function apply(ctx, config) {
   }
 
   const buildQuota = async () => {
-    // First open pays the provider round trip; later opens get the cache and a
-    // background revalidation once the snapshot is older than QUOTA_FRESH_MS.
-    if (quotaCache.value === undefined) await revalidateQuota()
+    // First open returns the local-only shell immediately and fills the
+    // official cache in the background (`refreshing: true`); later opens get
+    // the cache plus a background revalidation once it is older than
+    // QUOTA_FRESH_MS. Awaiting the provider round trip here used to block the
+    // first panel open for up to ~40 s (DEF-7).
+    if (quotaCache.value === undefined) void revalidateQuota()
     else if (Date.now() - quotaCache.at >= QUOTA_FRESH_MS) void revalidateQuota()
     const now = Date.now()
     const official = quotaCache.value?.providers ?? {}
@@ -712,7 +1221,10 @@ export async function apply(ctx, config) {
     for (const [id, entry] of Object.entries(official)) {
       if (entry.status !== 'no-key') ids.add(id)
     }
-    for (const line of lines) ids.add(line.provider)
+    // Same display-inferred partition as the aggregation table (DEF-4): a
+    // line logged with provider 'unknown' but a recognizable model id joins
+    // the inferred provider's card instead of a stray 'unknown' card.
+    for (const line of lines) ids.add(displayProvider(line))
     const cards = [...ids].sort().map((id) => ({
       id,
       displayName: PROVIDER_DISPLAY[id] ?? id,
@@ -746,6 +1258,12 @@ export async function apply(ctx, config) {
         throw new Error('providers 必须是对象')
       }
       for (const [providerId, entry] of Object.entries(providers)) {
+        // Plain-object assignment of '__proto__' would hit the prototype
+        // setter: the entry would vanish from JSON.stringify (silent config
+        // loss) and pollute the object behind `providers` (DEF-6).
+        if (providerId === '__proto__' || providerId === 'constructor' || providerId === 'prototype') {
+          throw new Error(`无效的供应商名称：${providerId}`)
+        }
         if (entry === null || typeof entry !== 'object') continue
         const windows = entry.windows
         if (windows === null || typeof windows !== 'object') continue
@@ -851,7 +1369,7 @@ export async function apply(ctx, config) {
     scope.effect(() => server.register({
       kind: 'exact',
       path: SNAPSHOT_PATH,
-      resource: async () => Response.json(buildSnapshot()),
+      resource: async (request) => Response.json(buildSnapshot(parseRange(request))),
     }), 'usage-quota: snapshot route')
     scope.effect(() => server.register({
       kind: 'exact',
@@ -874,11 +1392,16 @@ export async function apply(ctx, config) {
 
   const usageCommandText = (scope) => {
     const { kpiToday, kpiTotal } = aggregate()
-    const weekStart = Date.now() - SEVEN_DAYS
+    const now = Date.now()
+    const weekStart = now - SEVEN_DAYS
+    const monthDate = new Date(now)
+    const monthStart = new Date(monthDate.getFullYear(), monthDate.getMonth(), 1).getTime()
     const kpiWeek = newBucket()
+    const kpiMonth = newBucket()
     const modelTotals = new Map()
     for (const line of lines) {
       if (line.time >= weekStart) addToBucket(kpiWeek, line)
+      if (line.time >= monthStart) addToBucket(kpiMonth, line)
       let bucket = modelTotals.get(line.model)
       if (bucket === undefined) { bucket = newBucket(); modelTotals.set(line.model, bucket) }
       addToBucket(bucket, line)
@@ -893,8 +1416,12 @@ export async function apply(ctx, config) {
       .sort((left, right) => totalOf(right[1]) - totalOf(left[1]))
       .slice(0, 3)
       .map(([model, bucket], index) => `${index + 1}. ${model} — ${fmt(totalOf(bucket))} tokens（命中率 ${rateOf(bucket)}）`)
-    const chosen = scope === 'today' ? [['今日', kpiToday]] : scope === 'week' ? [['近 7 天', kpiWeek]] : scope === 'month' || scope === 'all' || scope === undefined || scope === ''
-      ? [['今日', kpiToday], ['近 7 天', kpiWeek], ['累计', kpiTotal]] : null
+    // scope '' cannot occur: the handler maps empty input to undefined.
+    const chosen = scope === 'today' ? [['今日', kpiToday]]
+      : scope === 'week' ? [['近 7 天', kpiWeek]]
+        : scope === 'month' ? [['今日', kpiToday], ['本月', kpiMonth], ['累计', kpiTotal]]
+          : scope === 'all' || scope === undefined ? [['今日', kpiToday], ['近 7 天', kpiWeek], ['累计', kpiTotal]]
+            : null
     if (chosen === null) {
       return { kind: 'error', text: '用法：/usage [today|week|month|all]' }
     }
@@ -927,12 +1454,23 @@ export async function apply(ctx, config) {
   // -------------------------------------------------------------------------
 
   const backfillSession = async (sid, header, persistence, query, liveNow) => {
-    const watermark = liveFloor.get(sid) ?? Infinity
+    // Frozen at entry for the early-exit decision only; the scan loop itself
+    // re-reads liveFloor lazily so that a live event arriving WHILE the
+    // history read is in flight claims its segment immediately: events at or
+    // above the fresh floor belong to the live channel and must not be
+    // folded a second time here.
+    const entryWatermark = liveFloor.get(sid) ?? Infinity
     // The fold floor comes from the ledger itself: usage lines (live and
     // backfilled alike) plus backfill markers, so a live segment folded by a
-    // previous run is never re-folded here.
-    const from = watermarkOf(sid) + 1
-    if (from >= watermark) return
+    // previous run is never re-folded here. The lower bound counts only
+    // on-disk coverage, though: a live fold from THIS run sits at/above the
+    // floor and must not hide a history gap below it (DEF-1).
+    const from = Math.max((histSeq.get(sid) ?? -1) + 1, (ledgerLastSeq.get(sid) ?? -1) + 1)
+    // Nothing to do only when BOTH channels are covered: the usage watermark
+    // reached the live floor AND the persisted stats watermark reached the
+    // usage floor (legacy meta rows without statsSeq stay at -1 and are
+    // rescanned once for their stats, without re-folding any usage line).
+    if (from >= entryWatermark && (sessions.get(sid)?.statsSeq ?? -1) + 1 >= from) return
     let events
     let handle
     try {
@@ -951,9 +1489,28 @@ export async function apply(ctx, config) {
     let scanned = from - 1
     try {
       adoptMeta(sid, header, true)
+      const adopted = sessions.get(sid)
+      // Backfill-time lineage top-up (contract §4.4): a legacy in-memory meta
+      // (old ledger rows carry no parentSession) is rewritten by one appended
+      // meta row when the persisted header knows better — never an in-place edit.
+      if (adopted !== undefined && adoptLineage(adopted, header)) persistMeta(adopted)
+      // Two channels, two lower bounds (t6 repair): usage folding keeps the
+      // ledger-watermark floor `from`, while stats counting starts at its own
+      // persisted watermark meta.statsSeq — a session whose meta rows were
+      // throttled behind its usage lines must not lose the events in between.
+      const statsFloor = (adopted?.statsSeq ?? -1) + 1
+      const scanFrom = Math.min(from, statsFloor)
+      let statsCounted = false
       for (const event of events) {
+        if (event.seq < scanFrom) continue
+        // Lazy live-floor read (t5 repair): a first live event may land while
+        // this read is pending; everything at/above that floor is the live
+        // channel's, everything below stays this scan's responsibility.
+        if (event.seq >= (liveFloor.get(sid) ?? Infinity)) break
+        // Stats count anything above their own watermark; usage folds only
+        // above the ledger floor — the channels never share a bound.
+        if (bumpStats(sid, event, false)) statsCounted = true
         if (event.seq < from) continue
-        if (event.seq >= watermark) break
         scanned = event.seq
         const meta = sessions.get(sid)
         if (meta !== undefined && event.time > meta.lastActive) meta.lastActive = event.time
@@ -974,13 +1531,22 @@ export async function apply(ctx, config) {
           cacheRead: contribution.d.cacheRead ?? 0, cacheWrite: contribution.d.cacheWrite ?? 0,
           reasoning: contribution.d.reasoning ?? 0,
         }, true)
-        lastSeq.set(sid, event.seq)
+        // Monotonic push: the backfill range can sit below a live-advanced
+        // lastSeq (the DEF-1 window), which must never regress the watermark.
+        lastSeq.set(sid, Math.max(lastSeq.get(sid) ?? -1, event.seq))
       }
       if (scanned >= from) {
         histSeq.set(sid, scanned)
         void writer.append({ sessionId: sid, seq: scanned, hist: true })
           .catch((error) => warn(`ledger marker failed: ${error.message}`))
       }
+      // Persist the stats accumulated over the scanned segment once (relaxed:
+      // any stats object, timestamps alone included), so the counters
+      // (turns/toolCalls in particular, which ledger usage lines cannot
+      // replay) and their statsSeq watermark survive the next restart
+      // (contract §5.2 补录).
+      const meta = sessions.get(sid)
+      if (statsCounted && meta?.stats !== undefined) persistStats(meta)
     } finally {
       if (handle !== undefined) await handle.close().catch(() => {})
     }
@@ -1045,7 +1611,7 @@ export async function apply(ctx, config) {
     scope.effect(() => {
       const initial = setTimeout(() => { void refreshTitles() }, 4000)
       const timer = setInterval(() => { void refreshTitles() }, 60000)
-      return () => { clearTimeout(initial); clearInterval(timer) }
+      return () => { clearInterval(initial); clearInterval(timer) }
     }, 'usage-quota: titles')
   })
 }

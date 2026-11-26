@@ -6,13 +6,33 @@
  * sort, expanded rows) lives outside the data lifecycle, so the 3 s auto
  * refresh never resets it; reset countdowns tick on their own 1 s timer and
  * re-render nothing but their own text node.
+ * 功能 7：分类色板（8 色，明暗两套，data-uq-theme 随主题 token 探测切换）、
+ * 柱状图按当日各模型占比堆叠分色（第五轮；无模型明细退化为单色整柱，图例可点
+ * 显隐并与折线图共用模型配色）、顶部 KPI 随
+ * 时间区间联动（kpi.range.tokens/hitRate）、GitHub 样式方块热力图
+ * （snap.heatmap + snap.heatmapWindow，窗口由第六轮的独立范围选择经 hfrom/hto 下发，
+ * 与顶部时间筛选正交；空日不填色，有数据日取单一蓝色相由浅到深的 4 级档位）。
+ * 第六轮：图表悬浮信息改成统一的结构化多行浮层（ChartTip：标题行 + 指标名/数值两列），
+ * 会话树子行不再回挂父对话名，只保留缩进层级。
+ * 第七轮：①走势图移除（页签只剩柱状/折线/饼图）②旧 Host 忽略 hfrom/hto 时按请求
+ * 窗口在客户端切片补零，覆盖不足则提示重启 DSH ③会话按钮文案改「跳转」/「Go」
+ * ④主表与会话树表 table-layout:fixed + colgroup 固定列宽 ⑤token 数值 K/M 紧凑显示、
+ * title 留千分位精确值 ⑥热力图格子按窗口天数分档缩放 ⑦点击日格把顶部时间筛选切到
+ * 该日（自定义单日半开区间）。
+ * 第七轮修复（复核 findings F1/F3/F4/F5/F6 + RA-F1/RA-F2）：兜底态把渲染窗口裁到
+ * 「请求窗口 ∩ 日级缓存覆盖」（未覆盖日不画成零、只给说明覆盖范围的提示；缓存让旧
+ * Host 下点击某日不再塌缩）；K/M 按四舍五入进位并去掉无意义 .0（最大 M）；热力图格子
+ * 不再逐格占 Tab 停靠点（roving tabindex：仅焦点日 tabIndex=0，方向键/Home/End 移动、
+ *  Enter/Space 应用 + 底部说明行）；Y 轴/饼图圆心的精确值改用
+ * aria-label 与浮层内可见括号值（SVG title 属性不显示提示）；加宽柱状图改用独立
+ * .uq-chart-wide 类；图例档位 title 带精确区间。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-usage-quota',
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useMemo, useCallback } = React
+    const { useState, useEffect, useMemo, useCallback, useRef } = React
 
     const NS = 'usageQuota'
     const PANEL_ID = 'usage-quota'
@@ -20,6 +40,36 @@ window.__ModuleLoader__.load({
     const QUOTA_URL = '/usage-quota/api/quota'
     const CONFIG_URL = '/usage-quota/api/config'
     const REFRESH_MS = 3000
+    /** 功能 1/3/6：折叠状态、模块顺序、时间维度的 localStorage 键（契约 §7.3）。 */
+    const LS_COLLAPSED = 'dsh-usage-quota:moduleCollapsed'
+    const LS_ORDER = 'dsh-usage-quota:moduleOrder'
+    const LS_TIME_RANGE = 'dsh-usage-quota:timeRange'
+    /** 第六轮：热力图独立时间范围（与顶部时间筛选正交）的持久化键。 */
+    const LS_HEAT_RANGE = 'dsh-usage-quota:heatRange'
+    /** 模块清单与默认顺序（契约 §0.1，顺序即默认渲染顺序）。会话树已并入
+     *  dimensions 模块的第六个标签，不再是独立模块；readCollapsed/readOrder 只认
+     *  本清单内的 id，旧 localStorage 里残留的 'sessionTree' 会被静默丢弃。 */
+    const MODULE_IDS = ['quota', 'charts', 'dimensions', 'recent']
+    /** 功能 6 快捷维度（契约 §6.2；第四轮只保留 全部/当日/昨天/本周/当月/自定义）；
+     *  all 不传参，custom 由用户选择起止「日」换算为半开 from/to。 */
+    const TIME_PRESETS = [
+      { id: 'all', key: 'timeAll' },
+      { id: 'today', key: 'timeToday' },
+      { id: 'yesterday', key: 'timeYesterday' },
+      { id: 'thisweek', key: 'timeThisweek' },
+      { id: 'thismonth', key: 'timeThismonth' },
+      { id: 'custom', key: 'timeCustom' },
+    ]
+    /** 第六轮：热力图独立范围（与顶部时间筛选互不影响，默认「最近三个月」）。
+     *  month = 当月、quarter = 最近三个月、half = 最近半年、custom = 两个日期输入。 */
+    const HEAT_RANGE_PRESETS = [
+      { id: 'month', key: 'heatRangeMonth' },
+      { id: 'quarter', key: 'heatRangeQuarter' },
+      { id: 'half', key: 'heatRangeHalf' },
+      { id: 'custom', key: 'heatRangeCustom' },
+    ]
+    const HEAT_RANGE_IDS = HEAT_RANGE_PRESETS.map((entry) => entry.id)
+    const HEAT_DEFAULT_PRESET = 'quarter'
 
     const zh = {
       panel: 'Token用量统计',
@@ -28,15 +78,18 @@ window.__ModuleLoader__.load({
       refreshFail: '本次自动刷新失败，展示的是上一次成功数据',
       loading: '正在读取用量数据…',
       errorHttp: '服务返回错误（HTTP {code}）',
+      parenOpen: '（',
+      parenClose: '）',
+      colon: '：',
       empty: '还没有统计到模型请求，开始一段对话后这里会显示用量。',
       kpiToday: '今日 Token',
       kpiTodayHit: '今日缓存命中率',
+      kpiRangeHit: '{range}缓存命中率',
       kpiTotal: '累计 Token',
       kpiTotalHit: '累计缓存命中率',
       kpiSession: '当前会话',
       kpiPressure: '上下文占用',
       latestActive: '最近活动会话',
-      noLiveSession: '暂无活动会话',
       subRequests: '{n} 次请求',
       subIn: '输入 {in_}',
       subCache: '命中 {cache}',
@@ -73,7 +126,6 @@ window.__ModuleLoader__.load({
       srcLocalRolling: '本机滚动',
       srcLocalFixed: '本机固定',
       srcUnknown: '未知',
-      noKey: '未在凭据库找到该供应商的 API key，显示本机推算。',
       officialError: '官方接口读取失败：{message}',
       dimTitle: '聚合维度',
       dimDay: '按天',
@@ -81,6 +133,7 @@ window.__ModuleLoader__.load({
       dimModel: '按模型',
       dimProvider: '按供应商',
       dimSession: '按对话',
+      dimTree: '会话树',
       colName: '名称',
       colRequests: '请求数',
       colTotal: '总 Token',
@@ -88,14 +141,22 @@ window.__ModuleLoader__.load({
       colCache: '缓存命中',
       colHitRate: '命中率',
       colOutput: '输出',
-      colReasoning: '推理',
       colShare: '占父行比例',
       colTime: '时间',
+      colStartTime: '开始时间',
+      colEndTime: '结束时间',
+      timeFallbackMark: ' †',
+      timeFallbackNote: '当前 Host 未提供区间时间，显示会话终身首末事件时间；重启 DSH 后为区间口径。',
       colKind: '类型',
       colProvider: '供应商',
       colModel: '模型',
       colSession: '会话',
       expandHint: '点击行展开模型明细；点击表头排序。',
+      openSession: '跳转',
+      openSessionHint: '在 DSH 中跳转到该会话',
+      openSessionCurrent: '该会话就是当前会话，无需跳转',
+      openSessionUnavailable: '当前环境不支持会话跳转，请联系 DSH 客户端开启会话工作区',
+      providerOther: '其他',
       otherProviderHint: '出现「其他」供应商时，可在下方设置里添加模型 ID 推断规则。',
       recentTitle: '最近请求明细',
       kindStep: '对话',
@@ -104,13 +165,12 @@ window.__ModuleLoader__.load({
       settings: '设置',
       settingsClose: '收起设置',
       settingsTitle: '配额手工配置（持久化到本机配置文件）',
-      settingsNote: '官方 API 可用时优先采用官方口径；手工配置用于官方不可用的供应商，重启后保留。留空的字段不保存。',
+      settingsNote: '官方 API 可用时优先采用官方口径；手工配置用于官方不可用的供应商，重启后保留。留空的字段不保存；重置时刻可精确到秒。',
       settingsLimit: '上限（token）',
-      settingsReset: '重置时刻',
-      settingsKind: '窗口类型',
       settingsSave: '保存配置',
       settingsSaved: '已保存并写盘',
       settingsSaveFail: '保存失败：{message}',
+      settingsLimitInvalid: '上限必须是正数：{fields}',
       settingsRules: '供应商推断规则（每行一条：正则 => 供应商名）',
       settingsRulesHint: '仅对日志中缺少供应商字段的记录生效；内置规则在其后追加匹配。',
       footSource: '数据来源：本机 DSH 会话日志（只读折叠进插件账本），不调用任何联网统计接口。',
@@ -119,6 +179,69 @@ window.__ModuleLoader__.load({
       footLedger: '账本：{dir}（{lines} 行 · {sessions} 个会话）',
       footWarnings: '运行警告',
       tz: '时区 {tz}',
+      collapseModule: '收起模块',
+      expandModule: '展开模块',
+      dragHandle: '拖拽排序（聚焦后 ↑/↓ 移动）',
+      moduleCharts: '用量图表',
+      timeAll: '全部',
+      timeToday: '当日',
+      timeYesterday: '昨天',
+      timeThisweek: '本周',
+      timeThismonth: '当月',
+      timeCustom: '自定义',
+      timeFrom: '起始日期',
+      timeTo: '结束日期',
+      timeCustomHint: '只选日期：起始日 00:00 起、截止日次日 00:00 止；留空起始视为不限，留空截止视为当前时刻',
+      timeInvalid: '起始日期必须早于结束日期',
+      chartBar: '柱状图',
+      chartLine: '折线图',
+      chartPie: '饼图',
+      chartMetricTokens: 'Token 用量',
+      legendToggleHint: '点击显示/隐藏该模型',
+      legendAllHidden: '已隐藏全部模型，点击图例恢复显示',
+      chartDimModel: '按模型',
+      chartDimProvider: '按供应商',
+      chartBack: '← 返回',
+      chartTotal: '合计',
+      tipShare: '占比',
+      chartHeatmap: '用量热力图',
+      heatClampedHint: '所选区间超过 371 天，热力图仅显示最近 371 天。',
+      heatEmpty: '所选区间内没有可展示的日期。',
+      heatNoUse: '无色 = 无用量',
+      heatScale: '少 → 多',
+      heatBands: '档位：{bands} tokens',
+      heatLevelLabel: '第 {n} 档：{range}',
+      heatRange: '{from}–{to} tokens',
+      heatRangeTop: '{from} tokens 及以上',
+      heatNoData: '暂无数据',
+      heatRangeLabel: '热力图范围',
+      heatRangeMonth: '当月',
+      heatRangeQuarter: '最近三个月',
+      heatRangeHalf: '最近半年',
+      heatRangeCustom: '自定义',
+      heatRangeHint: '独立于顶部时间筛选：起始日 00:00 起、截止日次日 00:00 止',
+      heatRangeInvalid: '热力图起始日期必须早于结束日期',
+      heatFallbackHint: '自定义范围不可用，热力图暂按最近三个月显示',
+      heatHostStale: '当前 Host 未支持独立热力图范围，重启 DSH 后生效。',
+      heatHostCoverage: '当前 Host 仅提供 {from} 至 {to} 的热力数据；重启 DSH 后可显示完整范围。',
+      heatClickHint: '点击查看该日明细',
+      heatGridHint: '点击格子，或按方向键选择后回车查看该日明细',
+      heatCellLabel: '{day}：Token {tokens}，请求 {requests}',
+      heatGridLabel: '用量热力图：{from} 至 {to}',
+      treeEmpty: '暂无会话血缘数据。',
+      treeColSelf: '自身',
+      treeColTotal: '合计（含子对话）',
+      treeChildren: '（含 {n} 个子对话）',
+      treeSubtreeTotal: '子树合计',
+      treeInclWait: '含等待',
+      colDuration: '耗时',
+      colTurns: '轮次',
+      colSteps: '步骤',
+      durHint: '耗时含空闲等待（子会话等父会话派活计入）；≈ 为历史近似值',
+      durSec: '{n} 秒',
+      durMinSec: '{m}:{s}',
+      durHourMin: '{h}.{m} 时',
+      tagStale: '过期',
     }
     const en = {
       panel: 'Token usage',
@@ -127,15 +250,18 @@ window.__ModuleLoader__.load({
       refreshFail: 'Auto refresh failed; showing the last successful data',
       loading: 'Loading usage data…',
       errorHttp: 'Server error (HTTP {code})',
+      parenOpen: ' (',
+      parenClose: ')',
+      colon: ':',
       empty: 'No model requests recorded yet. Start a conversation and usage appears here.',
       kpiToday: 'Today tokens',
       kpiTodayHit: 'Today cache hit rate',
+      kpiRangeHit: '{range} cache hit rate',
       kpiTotal: 'Total tokens',
       kpiTotalHit: 'Total cache hit rate',
       kpiSession: 'Current session',
       kpiPressure: 'Context pressure',
       latestActive: 'Latest active session',
-      noLiveSession: 'No live session',
       subRequests: '{n} requests',
       subIn: 'in {in_}',
       subCache: 'hit {cache}',
@@ -172,7 +298,6 @@ window.__ModuleLoader__.load({
       srcLocalRolling: 'local rolling',
       srcLocalFixed: 'local fixed',
       srcUnknown: 'unknown',
-      noKey: 'No API key for this provider in the credential store; showing local estimates.',
       officialError: 'Official read failed: {message}',
       dimTitle: 'Aggregations',
       dimDay: 'By day',
@@ -180,6 +305,7 @@ window.__ModuleLoader__.load({
       dimModel: 'By model',
       dimProvider: 'By provider',
       dimSession: 'By conversation',
+      dimTree: 'Conversation tree',
       colName: 'Name',
       colRequests: 'Requests',
       colTotal: 'Total tokens',
@@ -187,14 +313,22 @@ window.__ModuleLoader__.load({
       colCache: 'Cache hit',
       colHitRate: 'Hit rate',
       colOutput: 'Output',
-      colReasoning: 'Reasoning',
       colShare: 'Share of parent',
       colTime: 'Time',
+      colStartTime: 'Start time',
+      colEndTime: 'End time',
+      timeFallbackMark: ' †',
+      timeFallbackNote: 'The host did not provide range-scoped times; showing each session\'s lifetime first/last event times. Restart DSH for range-scoped values.',
       colKind: 'Kind',
       colProvider: 'Provider',
       colModel: 'Model',
       colSession: 'Session',
       expandHint: 'Click a row for its model breakdown; click a header to sort.',
+      openSession: 'Go',
+      openSessionHint: 'Go to this session in DSH',
+      openSessionCurrent: 'This is the session you are viewing',
+      openSessionUnavailable: 'Session navigation is not available in this environment',
+      providerOther: 'Other',
       otherProviderHint: 'When "其他/other" shows up, add model-id inference rules in Settings below.',
       recentTitle: 'Recent requests',
       kindStep: 'step',
@@ -203,13 +337,12 @@ window.__ModuleLoader__.load({
       settings: 'Settings',
       settingsClose: 'Close settings',
       settingsTitle: 'Manual quota configuration (persisted to the local config file)',
-      settingsNote: 'Official API values win when available; manual entries serve providers without an official source and survive restarts. Empty fields are not stored.',
+      settingsNote: 'Official API values win when available; manual entries serve providers without an official source and survive restarts. Empty fields are not stored; reset time accepts second precision.',
       settingsLimit: 'Limit (tokens)',
-      settingsReset: 'Reset at',
-      settingsKind: 'Window kind',
       settingsSave: 'Save configuration',
       settingsSaved: 'Saved to disk',
       settingsSaveFail: 'Save failed: {message}',
+      settingsLimitInvalid: 'Limit must be a positive number: {fields}',
       settingsRules: 'Provider inference rules (one per line: regex => provider)',
       settingsRulesHint: 'Applies only to records without a provider field; built-in rules match afterwards.',
       footSource: 'Source: this machine\'s DSH session logs, folded read-only into the plugin ledger; no statistics network calls.',
@@ -218,6 +351,69 @@ window.__ModuleLoader__.load({
       footLedger: 'Ledger: {dir} ({lines} lines · {sessions} sessions)',
       footWarnings: 'Runtime warnings',
       tz: 'tz {tz}',
+      collapseModule: 'Collapse module',
+      expandModule: 'Expand module',
+      dragHandle: 'Drag to reorder (↑/↓ when focused)',
+      moduleCharts: 'Usage charts',
+      timeAll: 'All',
+      timeToday: 'Today',
+      timeYesterday: 'Yesterday',
+      timeThisweek: 'This week',
+      timeThismonth: 'This month',
+      timeCustom: 'Custom',
+      timeFrom: 'Start date',
+      timeTo: 'End date',
+      timeCustomHint: 'Dates only: start at 00:00 of the start day, end at 00:00 of the day after the end day; empty start = no lower bound, empty end = now',
+      timeInvalid: 'Start date must be earlier than end date',
+      chartBar: 'Bar',
+      chartLine: 'Line',
+      chartPie: 'Pie',
+      chartMetricTokens: 'Token usage',
+      legendToggleHint: 'Click to show/hide this model',
+      legendAllHidden: 'All models are hidden; click a legend item to show them again',
+      chartDimModel: 'By model',
+      chartDimProvider: 'By provider',
+      chartBack: 'Back',
+      chartTotal: 'Total',
+      tipShare: 'Share',
+      chartHeatmap: 'Usage heatmap',
+      heatClampedHint: 'Range exceeds 371 days: the heatmap shows the latest 371 days only.',
+      heatEmpty: 'No days to display in the selected range.',
+      heatNoUse: 'No color = no usage',
+      heatScale: 'less → more',
+      heatBands: 'Levels: {bands} tokens',
+      heatLevelLabel: 'Level {n}: {range}',
+      heatRange: '{from}–{to} tokens',
+      heatRangeTop: '{from}+ tokens',
+      heatNoData: 'No data',
+      heatRangeLabel: 'Heatmap range',
+      heatRangeMonth: 'This month',
+      heatRangeQuarter: 'Last 3 months',
+      heatRangeHalf: 'Last 6 months',
+      heatRangeCustom: 'Custom',
+      heatRangeHint: 'Independent of the top time filter: start at 00:00 of the start day, end at 00:00 of the day after the end day',
+      heatRangeInvalid: 'Heatmap start date must be earlier than the end date',
+      heatFallbackHint: 'Custom range unavailable; showing the last 3 months',
+      heatHostStale: 'This Host does not support an independent heatmap range yet; restart DSH to apply it.',
+      heatHostCoverage: 'This Host only provides heatmap data from {from} to {to}; restart DSH to see the full range.',
+      heatClickHint: 'Click to see that day in detail',
+      heatGridHint: 'Click a cell, or move with the arrow keys and press Enter to see that day in detail',
+      heatCellLabel: '{day}: {tokens} tokens, {requests} requests',
+      heatGridLabel: 'Usage heatmap: {from} to {to}',
+      treeEmpty: 'No conversation lineage yet.',
+      treeColSelf: 'Self',
+      treeColTotal: 'Total (incl. children)',
+      treeChildren: '({n} children)',
+      treeSubtreeTotal: 'Subtree total',
+      treeInclWait: 'incl. wait',
+      colDuration: 'Duration',
+      colTurns: 'Turns',
+      colSteps: 'Steps',
+      durHint: 'Duration includes idle waiting (children waiting on the parent); ≈ marks historical estimates',
+      durSec: '{n}s',
+      durMinSec: '{m}:{s}',
+      durHourMin: '{h}.{m} h',
+      tagStale: 'stale',
     }
 
     // -----------------------------------------------------------------------
@@ -225,6 +421,26 @@ window.__ModuleLoader__.load({
     // -----------------------------------------------------------------------
 
     const fmt = (value) => Math.round(value).toLocaleString()
+    /** 第七轮：token 数值的紧凑显示（K/M，最大到 M，不出现 G）——<1000 原样、
+     *  <1e6 用 K 保留 1 位小数（如 12.3K）、≥1e6 用 M 保留 1 位（如 3.4M）。
+     *  只用于 token 量；请求数/轮次/步骤等计数继续走 fmt（精确千分位）。
+     *  第七轮修复：先按四舍五入到 1 位小数再定档——999,950 会进位成 1000K，此时转 M
+     *  （1M，不再出现 1000.0K）；无意义的小数 .0 去掉（1.0M → 1M、1200.0M → 1200M），
+     *  最大单位仍是 M（1.2e9 → 1200M）。 */
+    const trimTrailingZero = (text) => (text.endsWith('.0') ? text.slice(0, -2) : text)
+    const fmtTokensCompact = (value) => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+      const n = Math.round(value)
+      if (n < 1000) return String(n)
+      const thousands = Math.round(n / 100) / 10
+      if (thousands < 1000) return trimTrailingZero(thousands.toFixed(1)) + 'K'
+      return trimTrailingZero((Math.round(n / 1e5) / 10).toFixed(1)) + 'M'
+    }
+    /** 第七轮：千分位精确值，给紧凑显示的元素做 title/aria 兜底（如 1,234,567）。 */
+    const fmtExact = (value) => {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+      return Math.round(value).toLocaleString()
+    }
     const totalOf = (bucket) => bucket.input + bucket.cacheRead + bucket.cacheWrite + bucket.output + bucket.reasoning
     const hitRateOf = (bucket) => {
       const prompt = bucket.input + bucket.cacheRead
@@ -238,11 +454,17 @@ window.__ModuleLoader__.load({
     }
     const fmtDateTime = (epoch) => {
       const d = new Date(epoch)
-      return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
     }
     const fmtDay = (epoch) => {
       const d = new Date(epoch)
       return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+    }
+    /** 表格首末时间列（第四轮）：本地 YYYY-MM-DD HH:mm，不含秒；缺失值显示「—」。 */
+    const fmtDayMinute = (epoch) => {
+      if (!Number.isFinite(epoch) || epoch <= 0) return '—'
+      const d = new Date(epoch)
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
     }
     /** Cool colors for high hit rates, warm for low; readable in both themes. */
     const rateColor = (rate) => {
@@ -257,14 +479,188 @@ window.__ModuleLoader__.load({
       return 'var(--dsw-alias-state-success-primary)'
     }
 
-    function detectSid() {
+    /** 功能 7 主题探测：解析 --dsw-alias-bg-base 的亮度判断明暗——直接接入现有主题
+     * token 切换机制，token 缺失时退 prefers-color-scheme。Page 用 MutationObserver
+     * 监听 html/body 属性变化，即时刷新 .uq-page 的 data-uq-theme。 */
+    const luminanceOf = (raw) => {
+      const text = String(raw ?? '').trim()
+      const hex = text.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i)
+      if (hex) {
+        let body = hex[1]
+        if (body.length === 3) body = body.split('').map((ch) => ch + ch).join('')
+        const r = parseInt(body.slice(0, 2), 16) / 255
+        const g = parseInt(body.slice(2, 4), 16) / 255
+        const b = parseInt(body.slice(4, 6), 16) / 255
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+      }
+      const rgb = text.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/)
+      if (rgb) return (0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3])) / 255
+      return undefined
+    }
+    const detectDarkTheme = (el) => {
       try {
-        const match = window.location.href.match(/(session-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/)
-        return match ? match[1] : undefined
-      } catch {
-        return undefined
+        const target = el ?? document.documentElement
+        const lum = luminanceOf(getComputedStyle(target).getPropertyValue('--dsw-alias-bg-base'))
+        if (lum !== undefined) return lum < 0.5
+      } catch { /* 继续退化 */ }
+      try { return window.matchMedia('(prefers-color-scheme: dark)').matches } catch { return false }
+    }
+
+    /** localStorage 读取一律防御解析；写入静默失败（契约 §7.3）。 */
+    const lsRead = (key, fallback) => {
+      try {
+        const raw = localStorage.getItem(key)
+        if (raw === null || raw === undefined) return fallback
+        const parsed = JSON.parse(raw)
+        return parsed === null ? fallback : parsed
+      } catch { return fallback }
+    }
+    const lsWrite = (key, value) => {
+      try { localStorage.setItem(key, JSON.stringify(value)) } catch { /* 静默失败，不打断渲染 */ }
+    }
+    /** 折叠状态：缺省/非法 JSON = 全部展开；只保留已知模块 id 的 true 值。 */
+    const readCollapsed = () => {
+      const raw = lsRead(LS_COLLAPSED, null)
+      const out = {}
+      if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const id of MODULE_IDS) if (raw[id] === true) out[id] = true
+      }
+      return out
+    }
+    /** 模块顺序：缺省/非法 = 默认顺序；未知 id 丢弃、重复去重、缺失按缺省补齐（契约 §3.2）。 */
+    const readOrder = () => {
+      const raw = lsRead(LS_ORDER, null)
+      const source = Array.isArray(raw) ? raw.filter((id) => MODULE_IDS.includes(id)) : []
+      const dedup = [...new Set(source)]
+      return [...dedup, ...MODULE_IDS.filter((id) => !dedup.includes(id))]
+    }
+    // ----- 功能 6：时间维度换算（本地日历口径，契约 §6.2） -----
+    // 时区口径显式声明（契约 §0）：以下换算一律用浏览器本地时区，与快照 snap.timezone
+    // （服务端本地时区）一致——DSH 面板与 Host 同机运行。若未来支持远程面板，
+    // 须改为按 snap.timezone 经 Intl.DateTimeFormat 求 UTC 偏移后代入换算。
+    const startOfDay = (epoch) => { const d = new Date(epoch); d.setHours(0, 0, 0, 0); return d.getTime() }
+    const addDays = (epoch, n) => { const d = new Date(epoch); d.setDate(d.getDate() + n); return d.getTime() }
+    /** 快捷维度 → {from, to}（epoch ms，半开区间 [from, to)）；all 返回 null。
+     *  第四轮只剩 全部/当日/昨天/本周/当月；近三天/近三月/半年/一年 已移除。 */
+    const rangeForPreset = (preset, now) => {
+      const sod = startOfDay(now)
+      switch (preset) {
+        case 'today': return { from: sod, to: addDays(sod, 1) }
+        case 'yesterday': return { from: addDays(sod, -1), to: sod }
+        case 'thisweek': {
+          const monday = addDays(sod, -((new Date(sod).getDay() + 6) % 7))
+          return { from: monday, to: addDays(monday, 7) }
+        }
+        case 'thismonth': {
+          const d = new Date(sod)
+          return {
+            from: new Date(d.getFullYear(), d.getMonth(), 1).getTime(),
+            to: new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime(),
+          }
+        }
+        default: return null
       }
     }
+    /** 自定义区间只到「日」（第四轮）：type=date 的 YYYY-MM-DD → 本地当日 0 时；
+     *  非法/空值返回 NaN。显式拼 T00:00:00 走本地解析，避免 new Date('YYYY-MM-DD')
+     *  按 UTC 解析在西半球时区落成前一天。 */
+    const dayStartOfInput = (value) => {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return NaN
+      return startOfDay(new Date(value + 'T00:00:00').getTime())
+    }
+    /** 时间维度选中项持久化：仅存 preset 枚举；custom 不持久化起止（契约 §7.3）。 */
+    const readTimePreset = () => {
+      const raw = lsRead(LS_TIME_RANGE, null)
+      const preset = raw !== null && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.preset === 'string'
+        ? raw.preset : 'all'
+      return TIME_PRESETS.some((entry) => entry.id === preset) ? preset : 'all'
+    }
+    // ----- 第六轮：热力图独立范围（与顶部时间筛选正交） -----
+    /** 热力图范围持久化：preset 白名单 + custom 起止日期（YYYY-MM-DD）；缺省/非法
+     *  一律回退「最近三个月」，日期非法回退空串（等于不限）。 */
+    const readHeatRange = () => {
+      const raw = lsRead(LS_HEAT_RANGE, null)
+      const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+      const preset = typeof source.preset === 'string' && HEAT_RANGE_IDS.includes(source.preset)
+        ? source.preset : HEAT_DEFAULT_PRESET
+      const dayOf = (value) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '')
+      return { preset, from: dayOf(source.from), to: dayOf(source.to) }
+    }
+    /** 热力图独立窗口换算（本地日历口径，半开 [from, to)）：
+     *  month = 当月 1 日 0 时 ~ min(下月 1 日, 明日) 0 时（不铺未来日）；
+     *  quarter / half = 今天 0 时按日历月回退 3 / 6 个月（日钳制到目标月最后一天，
+     *  避免 5/31 - 3 月溢出成 3/3 而让窗口短 2-3 天）~ 明日 0 时；
+     *  custom = 起日 00:00 ~ 止日次日 00:00；from ≥ to 视为非法（error，调用方回退
+     *  默认档并提示）；起止都空 → null（由 heatWindowResolved 回退默认档）。 */
+    const heatWindowFor = (preset, fromInput, toInput, now) => {
+      const sod = startOfDay(finiteOr(now) ?? Date.now())
+      const tomorrow = addDays(sod, 1)
+      const monthStart = (offset) => {
+        const d = new Date(sod)
+        return new Date(d.getFullYear(), d.getMonth() + offset, 1).getTime()
+      }
+      /** 按日历月回退并把「日」钳制到目标月最后一天：目标月没有该日时取月末
+       *  （5/31 回退 3 个月 → 2/28，闰年 → 2/29），窗口跨度不再被日历溢出吃掉。 */
+      const monthsAgo = (count) => {
+        const d = new Date(sod)
+        const year = d.getFullYear()
+        const month = d.getMonth() - count
+        // 「下个月第 0 天」= 目标月最后一天；日历溢出由 Date 规范化自动回卷。
+        const lastDay = new Date(year, month + 1, 0).getDate()
+        return new Date(year, month, Math.min(d.getDate(), lastDay)).getTime()
+      }
+      if (preset === 'month') return { range: { from: monthStart(0), to: Math.min(monthStart(1), tomorrow) }, error: false }
+      if (preset === 'quarter') return { range: { from: monthsAgo(3), to: tomorrow }, error: false }
+      if (preset === 'half') return { range: { from: monthsAgo(6), to: tomorrow }, error: false }
+      const from = dayStartOfInput(fromInput)
+      const toDay = dayStartOfInput(toInput)
+      if (Number.isNaN(from) && Number.isNaN(toDay)) return { range: null, error: false }
+      const to = Number.isNaN(toDay) ? tomorrow : addDays(toDay, 1)
+      if (Number.isNaN(from)) return { range: { to }, error: false }
+      if (from >= to) return { range: null, error: true }
+      return { range: { from, to }, error: false }
+    }
+    /**
+     * 生效窗口（第六轮打磨）：自定义清空或起止非法时回退默认档「最近三个月」，
+     * 不再退回「跟随顶部筛选」的空窗口——保证控件显示的档位与请求里的 hfrom/hto
+     * 始终自洽。返回 { range, error, fallback, preset }：fallback=true 时 preset 为
+     * 默认档、error 保留原判据（非法时仍提示），range 一定是可用窗口。
+     */
+    const heatWindowResolved = (preset, fromInput, toInput, now) => {
+      const raw = heatWindowFor(preset, fromInput, toInput, now)
+      if (raw.range !== null && raw.range !== undefined) {
+        return { range: raw.range, error: raw.error, fallback: false, preset }
+      }
+      const fallback = heatWindowFor(HEAT_DEFAULT_PRESET, '', '', now)
+      return { range: fallback.range, error: raw.error, fallback: true, preset: HEAT_DEFAULT_PRESET }
+    }
+
+    /** 当前会话 id（第五轮修复）：DSH Web 的地址不参与会话路由，会话选择由
+     *  @deepseek-ai/dsh-client-ui-workspace 的 UiWorkspaceService 持有（其 selection
+     *  快照持久化在 localStorage 的 dsh.sessions.current）；优先读服务快照，服务未
+     *  挂载时读同一持久化快照。不再从 window.location 猜测。 */
+    const CURRENT_SESSION_KEY = 'dsh.sessions.current'
+    const currentSessionIdOf = (workspace) => {
+      try {
+        const selection = workspace !== null && workspace !== undefined ? workspace.selection : undefined
+        const snapshot = selection !== null && typeof selection === 'object' && typeof selection.getSnapshot === 'function'
+          ? selection.getSnapshot() : undefined
+        if (snapshot !== null && typeof snapshot === 'object'
+          && typeof snapshot.sessionId === 'string' && snapshot.sessionId !== '') return snapshot.sessionId
+      } catch { /* 服务快照不可读时退持久化快照 */ }
+      try {
+        const raw = window.localStorage.getItem(CURRENT_SESSION_KEY)
+        if (raw === null) return undefined
+        const parsed = JSON.parse(raw)
+        if (typeof parsed === 'string' && parsed !== '') return parsed
+        if (parsed !== null && typeof parsed === 'object'
+          && typeof parsed.sessionId === 'string' && parsed.sessionId !== '') return parsed.sessionId
+      } catch { /* 持久化快照不可读：当前会话未知 */ }
+      return undefined
+    }
+    /** 服务端把无法推断的供应商标为「其他」；英文界面用 providerOther 渲染。 */
+    const OTHER_PROVIDER_LABEL = '其他'
+    const providerLabelOf = (t, label) => (label === OTHER_PROVIDER_LABEL ? t('providerOther') : label)
 
     const CSS = `
       .uq-page { padding: 20px 24px 40px; color: var(--dsw-alias-label-primary); font: inherit; overflow-y: auto; height: 100%; box-sizing: border-box; }
@@ -281,6 +677,9 @@ window.__ModuleLoader__.load({
       .uq-section { background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1); border-radius: 10px; padding: 14px 16px; }
       .uq-section-title { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
       .uq-note { font-size: 12px; color: var(--dsw-alias-label-secondary); line-height: 1.6; margin: 4px 0; }
+      /* 第五轮：时间列降级（Host 未提供区间时间）时的表头 † 标注与表格下方说明行。 */
+      .uq-time-mark { color: var(--dsw-alias-state-warn-primary); font-weight: 600; }
+      .uq-time-fallback { margin: 6px 0 0; }
       .uq-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin-top: 10px; }
       .uq-provider { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-2); }
       .uq-provider-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -306,17 +705,33 @@ window.__ModuleLoader__.load({
       .uq-tab-active { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent); border-color: var(--dsw-alias-brand-primary); color: var(--dsw-alias-brand-primary); font-weight: 600; }
       .uq-tab-active:hover { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 24%, transparent); }
       .uq-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+      /* 第七轮：主表与会话树表列宽固定——table-layout:fixed + <colgroup> 像素列宽，
+         展开/收起子行、内容长短变化都不再改列宽（旧实现按内容自适应会跳）；超宽由
+         .uq-table-wrap 横向滚动兜底，单元格按列宽裁切。 */
+      .uq-table-fixed { table-layout: fixed; }
+      .uq-table-fixed th, .uq-table-fixed td { overflow: hidden; text-overflow: ellipsis; }
+      .uq-table-fixed .uq-row-label-text { max-width: 180px; }
+      /* 第四轮：按对话/会话树各加两列时间，列多时表格自身横向滚动，不撑破模块。 */
+      .uq-table-wrap { overflow-x: auto; }
       .uq-table th { text-align: right; color: var(--dsw-alias-label-secondary); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); cursor: pointer; user-select: none; white-space: nowrap; }
       .uq-table th:first-child, .uq-table td:first-child { text-align: left; }
       .uq-table th:hover { color: var(--dsw-alias-label-primary); }
       .uq-table td { padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: right; white-space: nowrap; }
       .uq-table tbody tr.uq-row:hover { background: var(--dsw-alias-bg-layer-2); cursor: pointer; }
-      .uq-row-label { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
-      .uq-sub-row > td { background: var(--dsw-alias-bg-layer-2); padding: 0; }
-      .uq-sub-table { width: 100%; border-collapse: collapse; font-size: 11px; }
-      .uq-sub-table td { padding: 4px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: right; white-space: nowrap; }
-      .uq-sub-table td:first-child { text-align: left; padding-left: 24px; }
-      .uq-sub-table tr:last-child td { border-bottom: none; }
+      /* 第五轮：名称单元格内嵌「跳转」控件（第七轮文案由「打开」改为「跳转」），
+         标签文字单独承担省略号，避免按钮被裁掉。 */
+      .uq-row-label { max-width: 340px; }
+      .uq-row-label-text { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+      /* RB5-F7：会话跳转按钮按触控目标放大（≥24px 高、≥44px 宽）并给 hover/focus 反馈；
+         仍为原生 button，点击 stopPropagation 不会误触发行展开。 */
+      .uq-open-btn { margin-left: 8px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; min-width: 44px; min-height: 24px; padding: 3px 9px; border-radius: 4px; font-size: 11px; line-height: 1.4; vertical-align: middle; touch-action: manipulation; }
+      .uq-open-btn:hover { background: var(--dsw-alias-bg-layer-2); text-decoration: underline; }
+      .uq-open-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .uq-open-btn[aria-disabled="true"] { color: var(--dsw-alias-label-secondary); cursor: default; text-decoration: none; background: none; }
+      /* 第五轮子行：不再是嵌套表格，改为与表头同结构的 <tr class="uq-sub-row">，
+         每列一个 <td>，模型名缩进 + 展开图标占位，逐列与表头对齐。 */
+      .uq-sub-row > td { background: var(--dsw-alias-bg-layer-2); font-size: 11px; }
+      .uq-sub-row > td.uq-sub-label { padding-left: 28px; }
       .uq-expand { display: inline-block; width: 14px; color: var(--dsw-alias-label-secondary); }
       .uq-settings { border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; padding: 12px; margin-top: 10px; }
       .uq-field { display: grid; grid-template-columns: 150px 1fr 1fr 130px; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; }
@@ -330,6 +745,116 @@ window.__ModuleLoader__.load({
       .uq-foot { font-size: 11px; color: var(--dsw-alias-label-secondary); line-height: 1.7; }
       .uq-muted { color: var(--dsw-alias-label-secondary); }
       .uq-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .uq-module-head { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; margin-bottom: 8px; border-radius: 6px; }
+      .uq-module-head:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+      .uq-module-head .uq-section-title { margin: 0; flex: 1; }
+      .uq-drag-handle { cursor: grab; color: var(--dsw-alias-label-secondary); padding: 2px 4px; border-radius: 4px; font-size: 13px; line-height: 1; }
+      .uq-drag-handle:hover, .uq-drag-handle:focus-visible { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); outline: none; }
+      .uq-drag-handle:active { cursor: grabbing; }
+      .uq-collapse-btn { border: none; background: none; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 13px; line-height: 1; }
+      .uq-collapse-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .uq-module-dragging { opacity: 0.45; }
+      .uq-timebar { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+      .uq-timebar > .uq-tab { padding: 4px 10px; }
+      .uq-time-custom { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; width: 100%; margin-top: 6px; }
+      .uq-time-custom .uq-input { width: auto; }
+      .uq-time-error { color: var(--dsw-alias-state-error-primary); font-size: 12px; }
+      .uq-chart { width: 100%; height: auto; display: block; }
+      /* 第七轮修复：定宽 SVG（热力图、日组加宽的柱状图）共用这套中性规则——原先加宽
+         柱状图借用 .uq-heat-svg 类名，同一页面两个 svg 同类名、role 语义混淆，现改用
+         独立的 .uq-chart-wide。overflow:visible 兜底短窗口月份标签不被根 svg 视口裁掉。 */
+      .uq-chart-wide, .uq-heat-svg { display: block; max-width: none; overflow: visible; }
+      .uq-chart-wide { width: auto; height: auto; }
+      .uq-heat-grid-hint { margin: 2px 0 0; }
+      .uq-axis { stroke: var(--dsw-alias-border-l2); stroke-width: 1; }
+      .uq-grid { stroke: var(--dsw-alias-border-l1); stroke-width: 1; }
+      .uq-axis-text { fill: var(--dsw-alias-label-secondary); font-size: 10px; }
+      .uq-chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; margin: 2px 0 8px; }
+      .uq-legend-item { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; border: none; background: none; color: var(--dsw-alias-label-secondary); font: inherit; padding: 0; max-width: 220px; }
+      .uq-legend-item:hover { color: var(--dsw-alias-label-primary); }
+      .uq-legend-off { opacity: 0.4; }
+      .uq-legend-swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+      .uq-legend-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      /* t6：柱状图去掉指标勾选组后的常显系列标注（唯一系列 = Token 用量）。 */
+      .uq-chart-caption { margin: 0 0 6px; font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+      .uq-seg { display: inline-flex; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; overflow: hidden; margin-bottom: 8px; }
+      .uq-seg > button { border: none; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; padding: 4px 10px; cursor: pointer; }
+      .uq-seg > button + button { border-left: 1px solid var(--dsw-alias-border-l1); }
+      .uq-seg-on { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent); color: var(--dsw-alias-brand-primary); font-weight: 600; }
+      .uq-subtotal > td { background: var(--dsw-alias-bg-layer-2); font-weight: 600; }
+      /* 功能 7 分类色板：≥8 色、明暗两套；Page 探测主题 token 亮度后把 data-uq-theme
+         写在 .uq-page 上，此处整组切换，图表一律 var(--uq-cat-N) 循环取色。 */
+      .uq-page {
+        --uq-cat-0: #2f6fd0; --uq-cat-1: #2e9e63; --uq-cat-2: #dd7a1c; --uq-cat-3: #cd4d4d;
+        --uq-cat-4: #8459c7; --uq-cat-5: #0e93a3; --uq-cat-6: #bf4f8f; --uq-cat-7: #a8891c;
+        /* 热力图色阶（第六轮）：单一蓝色相（HSL 色相固定 212°）的 4 级深浅，只保留
+           有数据档位 1..4；0 档（空日）不取色——fill:transparent + 1px 主题描边。
+           明主题由浅到深（WCAG 相对亮度 0.627→0.462→0.295→0.124 单调递减）；
+           打磨轮把 1 档从 #cce4ff(0.755) 加深到 #add3ff，对白底对比度 1.30:1 →
+           1.55:1（≥1.45），同时 2 档跟着加深到 #84b9f5，1↔2 档仍有 1.32:1 的层次；
+           暗主题由暗到亮（0.036→0.080→0.166→0.382 单调递增），两套各自单调。 */
+        --uq-heat-1: #add3ff; --uq-heat-2: #84b9f5; --uq-heat-3: #5c97db; --uq-heat-4: #2a64a7;
+      }
+      .uq-page[data-uq-theme='dark'] {
+        /* RB-f2：cat-3 由 #ef7d7d 调为更沉的绯红 #e05260——与相邻 cat-2 橙色在
+           deutan（Vienot 模拟）下距离 23.4 → 61.8（≥30）；亮色系 cat-2/3 距离
+           42.0 本已达标，两套相邻序列经脚本核验全部 ≥30。 */
+        --uq-cat-0: #7aaef2; --uq-cat-1: #5fce8f; --uq-cat-2: #f0a95e; --uq-cat-3: #e05260;
+        --uq-cat-4: #b49af0; --uq-cat-5: #52c8d8; --uq-cat-6: #e58fc0; --uq-cat-7: #dcc063;
+        /* 暗主题同色相（212°）反向亮度：深蓝 → 亮蓝，4 级单调递增；
+           最低档对深底对比 2.4:1，靠描边补足边界。 */
+        --uq-heat-1: #14365c; --uq-heat-2: #1f5189; --uq-heat-3: #3573bb; --uq-heat-4: #74aae7;
+      }
+      /* 第五轮：柱状图按模型占比堆叠分色（图例可点显隐），原指标勾选组已移除。 */
+      /* 热力图：横向滚动容器 + 定宽 SVG（不用 viewBox，保证方块 1:1 像素）。
+         .uq-chart-scroll 复用同一滚动容器职责，服务日组加宽的柱状图（RB-f1）。
+         定宽 SVG 的 display/max-width/overflow 规则已与 .uq-chart-wide 合并到上方共用。 */
+      .uq-heat-wrap, .uq-chart-scroll { overflow-x: auto; padding-bottom: 4px; }
+      /* 热力图区块头：左标题 + 右上角窗口截断小字（复用 .uq-note 的字号/次要色）。 */
+      .uq-heat-head { display: flex; align-items: baseline; gap: 8px; margin: 14px 0 8px; }
+      .uq-heat-head .uq-section-title { margin: 0; flex: 1; }
+      .uq-heat-clamped { margin: 0; text-align: right; flex-shrink: 0; }
+      /* 第七轮：旧 Host 忽略 hfrom/hto 时的覆盖不足/不识别提示（走 warn 色，不挤布局）。 */
+      .uq-heat-stale { margin: 0 0 8px; color: var(--dsw-alias-state-warn-primary); }
+      /* 第七轮：日格可点击（把顶部时间筛选切到该日）——指针手型 + 悬停高亮描边。
+         第七轮修复（↔ RA2-F1）：键盘焦点用「描边 + 外发光」与 hover 区分，焦点格可见。 */
+      .uq-heat-cell { cursor: pointer; }
+      .uq-heat-cell:hover { stroke: var(--dsw-alias-brand-primary); stroke-width: 2; }
+      .uq-heat-cell:focus-visible {
+        stroke: var(--dsw-alias-brand-primary); stroke-width: 2; outline: none;
+        filter: drop-shadow(0 0 3px var(--dsw-alias-brand-primary));
+      }
+      /* 第四轮热力图图例：无色 + 4 档色块（--uq-heat-1..4）+「少 → 多」方向说明；
+         每档的 token 区间写在色块的 title/aria 上（阈值取自 heatCellsOf 的四分位），
+         t6 起 5 个色块统一 1px 描边、同尺寸，并在图例下方加一行可见档位文字。 */
+      .uq-heat-legend { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--dsw-alias-label-secondary); margin: 0 0 4px; }
+      .uq-heat-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+      .uq-heat-swatch { display: inline-block; width: 11px; height: 11px; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l1); border-radius: 2px; flex-shrink: 0; }
+      .uq-heat-swatch-empty { background: transparent; }
+      .uq-heat-legend-dir { letter-spacing: 1px; }
+      .uq-heat-bands { margin: 0 0 8px; font-variant-numeric: tabular-nums; }
+      /* 第六轮：热力图独立范围选择条（当月/最近三个月/最近半年/自定义），
+         与顶部时间筛选并列但互不影响；自定义给两个 date 输入。 */
+      .uq-heat-range { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 8px; min-width: 0; }
+      .uq-heat-range-tabs { display: flex; gap: 4px; flex-wrap: wrap; min-width: 0; }
+      .uq-heat-range-tabs .uq-tab { padding: 4px 10px; }
+      .uq-heat-range-custom { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; width: 100%; min-width: 0; }
+      .uq-heat-range-custom .uq-input { width: auto; }
+      /* 打磨轮：极窄屏（≤360px）下档位/回退提示文字可换行、长 token 可在任意处断开，
+         不撑破模块容器；提示独占一行，不把两个日期输入挤变形。 */
+      .uq-heat-range-hint { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
+      /* 第六轮：图表浮层（结构化多行 tooltip）。宿主 position:relative，浮层绝对定位
+         其上；pointer-events:none 不抢悬停；两列 grid 让「指标名 …… 数值」右对齐；
+         底色/描边/文字全走主题 token，明暗两套自动跟随（暗主题另加阴影）。 */
+      .uq-tip-host { position: relative; }
+      .uq-tip { position: absolute; z-index: 5; pointer-events: none; box-sizing: border-box; min-width: 132px; max-width: 260px; overflow: hidden; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 11px; line-height: 1.55; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16); }
+      .uq-page[data-uq-theme='dark'] .uq-tip { background: var(--dsw-alias-bg-layer-2); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55); }
+      .uq-tip-title { font-weight: 600; margin-bottom: 3px; overflow-wrap: anywhere; }
+      .uq-tip-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; font-variant-numeric: tabular-nums; }
+      .uq-tip-label { color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .uq-tip-value { text-align: right; white-space: nowrap; }
+      /* 第七轮修复（↔ RA-F1）：浮层里的千分位精确值片段——次要色、小一号字，与紧凑值同行。 */
+      .uq-tip-exact { margin-left: 2px; font-size: 10px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
     `
 
     // -----------------------------------------------------------------------
@@ -337,13 +862,24 @@ window.__ModuleLoader__.load({
     // -----------------------------------------------------------------------
 
     /** Per-second countdown with its own timer: nothing else re-renders. */
-    function Countdown({ target, emptyText }) {
+    function Countdown({ target, emptyText, onExpire }) {
       const [now, setNow] = useState(() => Date.now())
+      const expired = useRef(false)
       useEffect(() => {
+        expired.current = false
         if (target === undefined || target === null) return undefined
-        const timer = setInterval(() => setNow(Date.now()), 1000)
+        const timer = setInterval(() => {
+          setNow(Date.now())
+          // The reset just happened: nudge the parent refresh once (debounced
+          // there) so the new window's numbers replace the stale ones without
+          // waiting for the next 3 s tick (DEF-8).
+          if (!expired.current && onExpire !== undefined && target - Date.now() <= 0) {
+            expired.current = true
+            onExpire()
+          }
+        }, 1000)
         return () => clearInterval(timer)
-      }, [target])
+      }, [target, onExpire])
       if (target === undefined || target === null) return h('span', { className: 'uq-dim' }, emptyText)
       const left = target - now
       if (left <= 0) return h('span', { className: 'uq-count' }, '0:00:00:00')
@@ -354,17 +890,18 @@ window.__ModuleLoader__.load({
       return h('span', { className: 'uq-count' }, `${days}:${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`)
     }
 
-    function KpiCard({ label, value, valueStyle, sub }) {
+    /** 第七轮：卡片数值用 K/M 紧凑显示，title 保留千分位精确值（vw 窄屏不挤爆）。 */
+    function KpiCard({ label, value, valueTitle, valueStyle, sub, subTitle }) {
       return h('div', { className: 'uq-card' },
         h('div', { className: 'uq-card-label' }, label),
-        h('div', { className: 'uq-card-value', style: valueStyle }, value),
-        sub !== undefined && h('div', { className: 'uq-card-sub' }, sub))
+        h('div', { className: 'uq-card-value', style: valueStyle, title: valueTitle }, value),
+        sub !== undefined && h('div', { className: 'uq-card-sub', title: subTitle }, sub))
     }
 
     const WINDOW_LABEL_KEYS = { '5h': 'win5h', '7d': 'win7d', month: 'winMonth' }
     const KIND_TAG = { rolling: 'kindRolling', fixed: 'kindFixed', api: 'kindApi' }
 
-    function QuotaWindow({ t, win, timezone }) {
+    function QuotaWindow({ t, win, timezone, onExpire }) {
       const ratio = win.ratio
       const exhausted = win.exceeded === true || (ratio !== undefined && ratio >= 1)
       const limitText = win.limitSource === 'official-api' ? t('limitOfficial')
@@ -396,105 +933,232 @@ window.__ModuleLoader__.load({
           h('i', { style: { width: Math.min(100, Math.max(0, ratio * 100)) + '%', background: barColor(ratio) } })),
         h('div', { className: 'uq-kv' },
           h('span', null, t('resetIn')),
-          h('span', null, h(Countdown, { target: win.resetAt, emptyText: win.resetSource === 'none' ? t('notStarted') : t('unknown') }))),
+          h('span', null, h(Countdown, { target: win.resetAt, emptyText: win.resetSource === 'none' ? t('notStarted') : t('unknown'), onExpire }))),
         h('div', { className: 'uq-kv' },
           h('span', null, t('resetAt')),
           h('span', null, win.resetAt !== undefined ? `${fmtDateTime(win.resetAt)} (${timezone}) · ${resetSourceText}` : '—')))
     }
 
-    function QuotaPanel({ t, quota }) {
+    /**
+     * 可折叠模块容器（功能 1）：标题行右侧渲染 ▾/▸，整行可点击
+     * （Enter/Space 可达）；收起时内容 null 短路，重型子组件不渲染。
+     * 折叠状态由父组件按模块 id 持久化到 localStorage。
+     */
+    function ModuleShell({ t, id, title, collapsed, onToggle, onHandleDragStart, onHandleDragEnd, onKeyMove, children }) {
+      const toggle = () => onToggle(id)
+      return h('section', { className: 'uq-section' },
+        h('div', {
+          className: 'uq-module-head',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': !collapsed,
+          onClick: toggle,
+          onKeyDown: (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              toggle()
+            }
+          },
+        },
+          h('span', {
+            className: 'uq-drag-handle',
+            role: 'button',
+            tabIndex: 0,
+            title: t('dragHandle'),
+            draggable: true,
+            onClick: (event) => event.stopPropagation(),
+            onDragStart: (event) => onHandleDragStart(event, id),
+            onDragEnd: onHandleDragEnd,
+            onKeyDown: (event) => {
+              if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+                event.preventDefault()
+                event.stopPropagation()
+                onKeyMove(id, event.key === 'ArrowUp' ? -1 : 1)
+              } else if (event.key === 'Enter' || event.key === ' ') {
+                event.stopPropagation()
+              }
+            },
+          }, '⠿'),
+          h('h2', { className: 'uq-section-title' }, title),
+          h('button', {
+            className: 'uq-collapse-btn',
+            'aria-label': collapsed ? t('expandModule') : t('collapseModule'),
+            'aria-expanded': !collapsed,
+            onClick: (event) => { event.stopPropagation(); toggle() },
+            onKeyDown: (event) => event.stopPropagation(),
+          }, collapsed ? '▸' : '▾')),
+        !collapsed && children)
+    }
+
+    function QuotaPanel({ t, quota, onExpire }) {
       if (quota === null || quota === undefined) return null
       const cards = quota.cards.map((card) => h('div', { className: 'uq-provider', key: card.id },
         h('div', { className: 'uq-provider-head' },
           h('span', { className: 'uq-provider-name' }, card.displayName),
           card.official.status === 'ok' && !card.official.stale && h('span', { className: 'uq-tag uq-tag-api' }, t('srcOfficial')),
-          card.official.stale && h('span', { className: 'uq-tag uq-tag-warn' }, 'stale'),
+          card.official.stale && h('span', { className: 'uq-tag uq-tag-warn' }, t('tagStale')),
           (card.official.status === 'none' || card.official.status === 'no-key') && h('span', { className: 'uq-tag' }, t('kindRolling') + ' / ' + t('kindFixed'))),
         card.official.stale && h('p', { className: 'uq-warn' }, t('quotaStale', { time: fmtDateTime(card.official.fetchedAt ?? quota.officialFetchedAt ?? Date.now()), message: card.official.message ?? '' })),
         card.official.status === 'error' && h('p', { className: 'uq-error-text' }, t('officialError', { message: card.official.message ?? '' })),
         (card.official.status === 'none' || card.official.status === 'no-key') && h('p', { className: 'uq-note' }, t('quotaNoteLocal')),
-        card.windows.map((win) => h(QuotaWindow, { key: win.id, t, win, timezone: quota.timezone }))))
-      return h('section', { className: 'uq-section' },
-        h('h2', { className: 'uq-section-title' }, t('quotaTitle')),
+        card.windows.map((win) => h(QuotaWindow, { key: win.id, t, win, timezone: quota.timezone, onExpire }))))
+      return h('div', null,
         h('p', { className: 'uq-note' }, t('quotaNoteOfficial')),
         quota.refreshing && h('p', { className: 'uq-note uq-muted' }, t('quotaRefreshing')),
         quota.cards.length === 0 && h('p', { className: 'uq-note' }, t('empty')),
         h('div', { className: 'uq-quota-grid' }, cards))
     }
 
-    const MAIN_COLUMNS = [
-      { id: 'label', key: 'colName', acc: (row) => row.label, text: true },
-      { id: 'requests', key: 'colRequests', acc: (row) => row.requests },
-      { id: 'total', key: 'colTotal', acc: (row) => totalOf(row) },
-      { id: 'input', key: 'colNew', acc: (row) => row.input },
-      { id: 'cacheRead', key: 'colCache', acc: (row) => row.cacheRead },
-      { id: 'hitRate', key: 'colHitRate', acc: (row) => hitRateOf(row) ?? -1 },
-      { id: 'output', key: 'colOutput', acc: (row) => row.output },
-      { id: 'reasoning', key: 'colReasoning', acc: (row) => row.reasoning },
-    ]
+    /** 会话跳转控件（第五轮修复）：通过 DSH 客户端服务 uiWorkspace.openSession
+     *  切换会话（会话路由不经过 URL）；服务不可用时 aria-disabled + 提示、不导航。
+     *  当前会话由 uiWorkspace 的会话选择快照判定；点击阻止冒泡，不触发行展开。 */
+    function OpenSessionButton({ t, targetId, sessionNav }) {
+      if (typeof targetId !== 'string' || targetId === '') return null
+      const isCurrent = sessionNav !== undefined && sessionNav.currentId === targetId
+      const available = sessionNav !== undefined && sessionNav.available === true
+      const title = isCurrent ? t('openSessionCurrent') : available ? t('openSessionHint') : t('openSessionUnavailable')
+      return h('button', {
+        type: 'button',
+        className: 'uq-link-btn uq-open-btn',
+        title,
+        'aria-label': title + ': ' + targetId,
+        'aria-disabled': (isCurrent || !available) ? 'true' : undefined,
+        onClick: (event) => {
+          event.stopPropagation()
+          event.preventDefault()
+          if (isCurrent || !available) return
+          sessionNav.open(targetId)
+        },
+        onKeyDown: (event) => event.stopPropagation(),
+      }, t('openSession'))
+    }
 
-    function DimTable({ t, rows, sort, setSort, expanded, toggleExpand }) {
+    /** 第七轮：聚合表固定列宽（px）——table-layout: fixed + <colgroup> 逐列下发，
+     *  展开/收起模型子行、内容长短变化都不再改列宽（旧实现按内容自适应会跳）；
+     *  超宽时由 .uq-table-wrap 横向滚动，长文本由既有 ellipsis/title 兜底。 */
+    const MAIN_COLUMNS = [
+      { id: 'label', key: 'colName', acc: (row) => row.label, text: true, width: 280 },
+      { id: 'requests', key: 'colRequests', acc: (row) => row.requests, width: 84 },
+      { id: 'total', key: 'colTotal', acc: (row) => totalOf(row), width: 116 },
+      { id: 'cacheRead', key: 'colCache', acc: (row) => row.cacheRead, width: 116 },
+      { id: 'hitRate', key: 'colHitRate', acc: (row) => hitRateOf(row) ?? -1, width: 92 },
+      { id: 'output', key: 'colOutput', acc: (row) => row.output, width: 92 },
+    ]
+    /** 第四轮：按对话表追加「开始/结束时间」两列（Host t1 的区间口径 firstTime/lastTime）；
+     * 缺失时间排序按 -1 处理（升序时排最前），与命中率缺省 -1 的既有写法一致。
+     * 第七轮：两列各 130px，加入主表 780px 后整表 1040px 恰好落在内容区宽度内。 */
+    const TIME_COLUMNS = [
+      { id: 'firstTime', key: 'colStartTime', acc: (row) => finiteOr(row.firstTime) ?? -1, width: 130 },
+      { id: 'lastTime', key: 'colEndTime', acc: (row) => finiteOr(row.lastTime) ?? -1, width: 130 },
+    ]
+    /** 会话树表的固定列宽（px，列序与表头一致：名称/自身/合计/耗时/轮次/步骤/开始/结束）。 */
+    const TREE_COLUMN_WIDTHS = [280, 136, 156, 96, 68, 68, 130, 130]
+    /** 固定列宽的表格（主表/会话树）：列宽来自 <colgroup>，内容再长也不撑列。 */
+    const fixedColgroup = (columns) => h('colgroup', null,
+      columns.map((column) => h('col', { key: column.id, style: { width: column.width + 'px' } })))
+
+    function DimTable({ t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand }) {
+      const columns = dim === 'session' ? [...MAIN_COLUMNS, ...TIME_COLUMNS] : MAIN_COLUMNS
+      /** 时间列降级（第五轮）：该表所有行都没有区间口径 firstTime/lastTime 时，说明
+       *  Host 未提供区间时间，回退 sessions[].stats 的终身首末事件戳，并在表头加 †
+       *  与表下说明行；Host 一旦提供区间时间自动切回区间口径且不显示说明行。 */
+      const fallbackTimes = dim === 'session' && rows.length > 0
+        && !rows.some((row) => Number.isFinite(row.firstTime) || Number.isFinite(row.lastTime))
+      const spanOfRow = (row) => {
+        if (!fallbackTimes) return { first: finiteOr(row.firstTime), last: finiteOr(row.lastTime) }
+        const stats = sessionStats?.get(row.key)
+        return { first: finiteOr(stats?.firstEventAt), last: finiteOr(stats?.lastEventAt) }
+      }
+      /** 排序必须与显示同源（第五轮修复 RB5-F2）：降级模式下时间列显示的是
+       *  sessions[].stats，排序也走 spanOfRow，而不是恒为 -1 的 row.firstTime。 */
+      const sortAccessorOf = (column) => {
+        if (fallbackTimes && column.id === 'firstTime') return (row) => finiteOr(spanOfRow(row).first) ?? -1
+        if (fallbackTimes && column.id === 'lastTime') return (row) => finiteOr(spanOfRow(row).last) ?? -1
+        return column.acc
+      }
       const sorted = useMemo(() => {
-        const column = MAIN_COLUMNS.find((entry) => entry.id === sort.col) ?? MAIN_COLUMNS[2]
+        // 时间列只在「按对话」存在：切换维度后旧排序键可能不在当前列里，此时按默认
+        // 口径（总 Token 降序）排，而不是沿用上一个维度留下的方向。
+        const column = columns.find((entry) => entry.id === sort.col)
+        const dir = column === undefined ? -1 : sort.dir
+        const active = column ?? columns[2]
+        const acc = sortAccessorOf(active)
         return [...rows].sort((left, right) => {
-          const a = column.acc(left)
-          const b = column.acc(right)
+          const a = acc(left)
+          const b = acc(right)
           const order = typeof a === 'string' ? a.localeCompare(b) : a - b
-          return sort.dir * order
+          return dir * order
         })
-      }, [rows, sort])
+      }, [rows, sort, dim, fallbackTimes, sessionStats])
       const clickHeader = (id) => {
         setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: id === 'label' ? 1 : -1 })
       }
-      const headerCells = MAIN_COLUMNS.map((column) => h('th', {
-        key: column.id,
-        onClick: () => clickHeader(column.id),
-        'aria-sort': sort.col === column.id ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined,
-      }, t(column.key), sort.col === column.id ? (sort.dir === 1 ? ' ▲' : ' ▼') : ''))
+      const headerCells = columns.map((column) => {
+        const marked = fallbackTimes && (column.id === 'firstTime' || column.id === 'lastTime')
+        return h('th', {
+          key: column.id,
+          onClick: () => clickHeader(column.id),
+          'aria-sort': sort.col === column.id ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined,
+        }, t(column.key),
+          marked && h('span', { className: 'uq-time-mark', title: t('timeFallbackNote') }, t('timeFallbackMark')),
+          sort.col === column.id ? (sort.dir === 1 ? ' ▲' : ' ▼') : '')
+      })
       const bodyRows = []
       for (const row of sorted) {
         const isOpen = expanded.has(row.key)
         const total = totalOf(row)
         const rate = hitRateOf(row)
+        const span = spanOfRow(row)
+        // 未知供应商在服务端标记为「其他」，英文界面按 providerOther 渲染（RB5-F5）。
+        const label = dim === 'provider' ? providerLabelOf(t, row.label) : row.label
         bodyRows.push(h('tr', { key: row.key, className: 'uq-row', onClick: () => toggleExpand(row.key), 'aria-expanded': isOpen },
-          h('td', { className: 'uq-row-label', title: row.label },
-            h('span', { className: 'uq-expand' }, isOpen ? '▾' : '▸'), row.label),
+          h('td', { className: 'uq-row-label', title: label },
+            h('span', { className: 'uq-expand' }, isOpen ? '▾' : '▸'),
+            h('span', { className: 'uq-row-label-text' }, label),
+            dim === 'session' && h(OpenSessionButton, { t, targetId: row.key, sessionNav })),
           h('td', null, fmt(row.requests)),
-          h('td', null, h('b', null, fmt(total))),
-          h('td', null, fmt(row.input)),
-          h('td', null, fmt(row.cacheRead)),
+          h('td', { title: fmtExact(total) }, h('b', null, fmtTokensCompact(total))),
+          h('td', { title: fmtExact(row.cacheRead) }, fmtTokensCompact(row.cacheRead)),
           h('td', { style: { color: rateColor(rate) } }, pct(rate)),
-          h('td', null, fmt(row.output)),
-          h('td', null, row.reasoning > 0 ? fmt(row.reasoning) : '—')))
+          h('td', { title: fmtExact(row.output) }, fmtTokensCompact(row.output)),
+          dim === 'session' && h('td', null, fmtDayMinute(span.first)),
+          dim === 'session' && h('td', null, fmtDayMinute(span.last))))
         if (isOpen) {
-          const subRows = row.models.map((model) => {
+          // 第五轮：子行与主表同一 table/tbody，每列一个 <td>，与表头逐列对齐；
+          // 模型名缩进 + 展开图标占位，占比并入总 Token 单元格（第七轮起 token 用
+          // K/M 紧凑显示，如「1.2K · 35%」，title 里保留千分位精确值）。
+          const models = Array.isArray(row.models) ? row.models : []
+          for (const model of models) {
             const modelTotal = totalOf(model)
             const modelRate = hitRateOf(model)
             const share = total > 0 ? modelTotal / total : undefined
-            return h('tr', { key: model.key },
-              h('td', { className: 'uq-ellipsis', title: model.label }, model.label),
-              h('td', null, t('colRequests') + ' ' + fmt(model.requests)),
-              h('td', null, t('colTotal') + ' ' + fmt(modelTotal)),
-              h('td', null, t('colCache') + ' ' + fmt(model.cacheRead)),
-              h('td', { style: { color: rateColor(modelRate) } }, t('colHitRate') + ' ' + pct(modelRate)),
-              h('td', null, t('colNew') + ' ' + fmt(model.input)),
-              h('td', null, t('colShare') + ' ' + pct(share)))
-          })
-          bodyRows.push(h('tr', { key: row.key + ':sub', className: 'uq-sub-row' },
-            h('td', { colSpan: MAIN_COLUMNS.length },
-              h('table', { className: 'uq-sub-table' },
-                h('tbody', null, subRows)))))
+            bodyRows.push(h('tr', { key: row.key + ':' + model.key, className: 'uq-sub-row' },
+              h('td', { className: 'uq-row-label uq-sub-label', title: model.label },
+                h('span', { className: 'uq-expand' }, '·'),
+                h('span', { className: 'uq-row-label-text' }, model.label)),
+              h('td', null, fmt(model.requests)),
+              h('td', { title: fmtExact(modelTotal) + ' · ' + t('colShare') + ': ' + pct(share) },
+                h('b', null, fmtTokensCompact(modelTotal)), share === undefined ? '' : ' · ' + pct(share)),
+              h('td', { title: fmtExact(model.cacheRead) }, fmtTokensCompact(model.cacheRead)),
+              h('td', { style: { color: rateColor(modelRate) } }, pct(modelRate)),
+              h('td', { title: fmtExact(model.output) }, fmtTokensCompact(model.output)),
+              dim === 'session' && h('td', null, fmtDayMinute(finiteOr(model.firstTime))),
+              dim === 'session' && h('td', null, fmtDayMinute(finiteOr(model.lastTime)))))
+          }
         }
       }
       return h('div', null,
-        h('table', { className: 'uq-table' },
-          h('thead', null, h('tr', null, headerCells)),
-          h('tbody', null, bodyRows)))
+        h('div', { className: 'uq-table-wrap' },
+          h('table', { className: 'uq-table uq-table-fixed' },
+            fixedColgroup(columns),
+            h('thead', null, h('tr', null, headerCells)),
+            h('tbody', null, bodyRows))),
+        fallbackTimes && h('p', { className: 'uq-note uq-time-fallback' }, t('timeFallbackNote')))
     }
 
     function RecentTable({ t, recent }) {
       const rows = recent.slice(0, 30)
-      if (rows.length === 0) return null
+      if (rows.length === 0) return h('p', { className: 'uq-note' }, t('empty'))
       const headerLabels = [t('colTime'), t('colKind'), t('colProvider'), t('colModel'), t('colSession'), t('colNew'), t('colCache'), t('colOutput'), t('colTotal'), t('colHitRate')]
       const bodyRows = rows.map((row, index) => {
         const rate = hitRateOf(row)
@@ -502,50 +1166,1383 @@ window.__ModuleLoader__.load({
         return h('tr', { key: index },
           h('td', null, fmtDateTime(row.time)),
           h('td', null, kindLabel),
-          h('td', null, row.provider),
+          h('td', null, providerLabelOf(t, row.provider)),
           h('td', { className: 'uq-ellipsis', style: { maxWidth: '150px' }, title: row.model }, row.model),
           h('td', { className: 'uq-ellipsis', style: { maxWidth: '150px' }, title: row.title || row.sessionId }, row.title || row.sessionId.slice(0, 8)),
-          h('td', null, fmt(row.input)),
-          h('td', null, fmt(row.cacheRead)),
-          h('td', null, fmt(row.output)),
-          h('td', null, fmt(totalOf(row))),
+          h('td', { title: fmtExact(row.input) }, fmtTokensCompact(row.input)),
+          h('td', { title: fmtExact(row.cacheRead) }, fmtTokensCompact(row.cacheRead)),
+          h('td', { title: fmtExact(row.output) }, fmtTokensCompact(row.output)),
+          h('td', { title: fmtExact(totalOf(row)) }, fmtTokensCompact(totalOf(row))),
           h('td', { style: { color: rateColor(rate) } }, pct(rate)))
       })
-      return h('section', { className: 'uq-section' },
-        h('h2', { className: 'uq-section-title' }, t('recentTitle')),
+      return h('div', null,
         h('table', { className: 'uq-table' },
           h('thead', null, h('tr', null, headerLabels.map((label, index) => h('th', { key: index }, label)))),
           h('tbody', null, bodyRows)))
     }
 
+    // -----------------------------------------------------------------------
+    // 功能 2：图表区（纯手写 SVG，契约 §2；禁止外部图表库/CDN）
+    // -----------------------------------------------------------------------
+
+    const CHART_W = 720
+    const CHART_H = 220
+    const CHART_PAD = { top: 10, right: 12, bottom: 26, left: 48 }
+    /** 功能 7 多系列循环取色：统一分类色板（8 色，明暗两套随 data-uq-theme 切换），
+     * 饼扇区/柱系列/折线模型各按序号循环取用（契约 §2.2 由色板变量接管）。 */
+    const PALETTE_SIZE = 8
+    const catColor = (index) => `var(--uq-cat-${index % PALETTE_SIZE})`
+    /** 全窗口模型顺序（第五轮）：按模型总 token 降序编号，颜色 = catColor(index)，
+     *  柱状堆叠与折线图共用同一映射，同一模型在两图中颜色一致、跨刷新稳定。 */
+    const orderedModelsOf = (days) => {
+      const totals = new Map()
+      for (const row of days) {
+        for (const sub of (Array.isArray(row.models) ? row.models : [])) {
+          totals.set(sub.key, (totals.get(sub.key) ?? 0) + totalOf(sub))
+        }
+      }
+      return [...totals.entries()]
+        .sort((left, right) => right[1] - left[1])
+        .map(([model]) => model)
+    }
+    const modelColorsOf = (models) => new Map(models.map((model, index) => [model, catColor(index)]))
+    const niceCeil = (value) => {
+      if (value <= 0) return 1
+      const base = Math.pow(10, Math.floor(Math.log10(value)))
+      const frac = value / base
+      return (frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10) * base
+    }
+    const dayLabelOf = (key) => typeof key === 'string' && key.length >= 10 ? key.slice(5, 10) : String(key)
+
+    /** Y 轴网格线 + 刻度文字（0 线为坐标轴）；width 供加宽画布（横轴滚动）时覆盖。
+     *  第七轮：刻度文字用紧凑格式（fmtTokensCompact）。
+     *  第七轮修复：SVG `<text>` 的 title 属性在 Chrome 不显示原生提示 → 精确值改放
+     *  aria-label（可被辅助技术与自检读到），不再用一个不会显示的悬停承诺误导用户。 */
+    function YAxis({ max, format, width }) {
+      const innerH = CHART_H - CHART_PAD.top - CHART_PAD.bottom
+      const w = width ?? CHART_W
+      return [0, 0.25, 0.5, 0.75, 1].map((fraction) => {
+        const y = CHART_PAD.top + innerH * (1 - fraction)
+        return h('g', { key: 'y' + fraction },
+          h('line', {
+            x1: CHART_PAD.left, x2: w - CHART_PAD.right, y1: y, y2: y,
+            className: fraction === 0 ? 'uq-axis' : 'uq-grid',
+          }),
+          h('text', {
+            x: CHART_PAD.left - 6, y: y + 3, textAnchor: 'end', className: 'uq-axis-text',
+            'aria-label': fmtExact(max * fraction),
+          }, format(max * fraction)))
+      })
+    }
+
+    /** X 轴日标签；桶过多时抽样保证可读。 */
+    function XLabels({ data, xOf }) {
+      const step = Math.max(1, Math.ceil(data.length / 12))
+      const labels = []
+      for (let i = 0; i < data.length; i += step) {
+        labels.push(h('text', { key: 'x' + i, x: xOf(i), y: CHART_H - 8, textAnchor: 'middle', className: 'uq-axis-text' }, dayLabelOf(data[i].key)))
+      }
+      return labels
+    }
+
+    const xScaleOf = (data) => {
+      const slot = (CHART_W - CHART_PAD.left - CHART_PAD.right) / data.length
+      return (i) => CHART_PAD.left + slot * (i + 0.5)
+    }
+
+    /** 空态统一规则：区间内无数据行 → 占位文字，不渲染坐标系（契约 §2.3）。 */
+    const chartEmpty = (t) => h('p', { className: 'uq-note' }, t('empty'))
+
+    /** 柱状图单系列取值（第四轮）：固定 token 用量，缺 tokens 字段时退六项合计；
+     *  第五轮用于「当日无模型明细」时单色整柱的取值。 */
+    const barValueOf = (row) => Number.isFinite(row.tokens) ? row.tokens : totalOf(row)
+
+    // -----------------------------------------------------------------------
+    // 第六轮：统一图表浮层（结构化多行，替代原先糊成一行的 SVG <title>）
+    // -----------------------------------------------------------------------
+
+    /** 浮层与容器四边的最小留白（px）。 */
+    const TIP_EDGE = 8
+    /** 浮层宽度上限（px，与 .uq-tip 的 max-width 同值）：按上限夹取，宁可左移也不越界。 */
+    const TIP_WIDTH = 260
+    /** 浮层高度估算（px）：标题行 + 每行指标（11px 字号 / 1.55 行高 + 内边距），
+     *  只用于定位夹取——估高偏大只会让浮层更靠内，不会越出容器。 */
+    const TIP_TITLE_HEIGHT = 34
+    const TIP_ROW_HEIGHT = 17
+    /**
+     * 浮层定位（纯函数，供 DOM-less 自检直接驱动）：指针坐标 → 容器内 left/top。
+     * 默认落在指针右下 14px；右侧/下方放不下就翻到指针左侧/上方；最后整体夹进
+     * [TIP_EDGE, 容器尺寸 - TIP_EDGE] 内，所以靠右/靠底悬停也不越出图表容器。
+     */
+    const tipPlacementOf = (pointer, box, size) => {
+      const boxW = Math.max(0, finiteOr(box?.width) ?? 0)
+      const boxH = Math.max(0, finiteOr(box?.height) ?? 0)
+      const tipW = Math.min(Math.max(0, finiteOr(size?.width) ?? TIP_WIDTH), Math.max(0, boxW - TIP_EDGE * 2))
+      const estimateH = Math.max(0, finiteOr(size?.height) ?? 0)
+      const tipH = Math.min(estimateH, Math.max(0, boxH - TIP_EDGE * 2))
+      const px = finiteOr(pointer?.x) ?? 0
+      const py = finiteOr(pointer?.y) ?? 0
+      let left = px + 14
+      if (left + tipW > boxW - TIP_EDGE) left = px - tipW - 14
+      let top = py + 14
+      if (top + tipH > boxH - TIP_EDGE) top = py - tipH - 14
+      return {
+        left: Math.min(Math.max(TIP_EDGE, left), Math.max(TIP_EDGE, boxW - TIP_EDGE - tipW)),
+        top: Math.min(Math.max(TIP_EDGE, top), Math.max(TIP_EDGE, boxH - TIP_EDGE - tipH)),
+        // 浮层极高时把高度夹进容器（CSS overflow:hidden 截断超出部分）：10+ 行的
+        // 多行提示也不会越出容器底边。容器尺寸未知时退回估算高度。
+        maxHeight: estimateH > 0 ? (boxH > 0 ? tipH : estimateH) : undefined,
+      }
+    }
+    /** 浮层尺寸估算（纯函数）：宽度按 CSS max-width，高度 = 标题行 + 每行指标。
+     *  show() 用它把行数换算成夹取用的尺寸，自检可直接验证 10+ 行的估值。 */
+    const tipSizeOf = (rowCount) => {
+      const rows = Math.max(0, finiteOr(rowCount) ?? 0)
+      return { width: TIP_WIDTH, height: TIP_TITLE_HEIGHT + TIP_ROW_HEIGHT * rows }
+    }
+    /**
+     * 浮层状态 + 宿主容器：四个图表与热力图共用同一套定位/清空逻辑。
+     * show(event, title, rows) 把鼠标视口坐标换算成宿主内坐标；rows 为
+     * [{ label, value }]（label 左、value 右两列），由 ChartTip 统一排版。
+     */
+    const useChartTip = () => {
+      const [tip, setTip] = useState(null)
+      const host = useRef(null)
+      const hide = () => setTip(null)
+      const show = (event, title, rows) => {
+        const node = host.current
+        const box = { width: 0, height: 0 }
+        let px = finiteOr(event?.clientX) ?? 0
+        let py = finiteOr(event?.clientY) ?? 0
+        if (node !== null && node !== undefined && typeof node.getBoundingClientRect === 'function') {
+          const rect = node.getBoundingClientRect()
+          px -= finiteOr(rect?.left) ?? 0
+          py -= finiteOr(rect?.top) ?? 0
+          box.width = finiteOr(rect?.width) ?? 0
+          box.height = finiteOr(rect?.height) ?? 0
+        }
+        const rowCount = Array.isArray(rows) ? rows.length : 0
+        const size = tipSizeOf(rowCount)
+        setTip({ ...tipPlacementOf({ x: px, y: py }, box, size), title, rows })
+      }
+      return { tip, hostProps: { ref: host, className: 'uq-tip-host', onMouseLeave: hide }, show, hide }
+    }
+    /**
+     * 第七轮修复（↔ RA-F1）：「悬停显示千分位精确值」必须在浮层里真正兑现——
+     * 浮层 pointer-events:none，写在值上的 title 属性用户看不到。因此 token 行在紧凑值
+     * 后面再给一段括号精确值（.uq-tip-exact 次要小字），紧凑值与精确值相同时不重复；
+     * title 仍保留纯精确值，供 DOM 断言与读屏使用。
+     */
+    const tipTokenRow = (t, label, value) => {
+      const compactText = fmtTokensCompact(value)
+      const exactText = fmtExact(value)
+      const row = { label, value: compactText, title: exactText }
+      if (compactText !== exactText) row.exact = t('parenOpen') + exactText + t('parenClose')
+      return row
+    }
+    /** 浮层视图：首行标题 + 每项一行「指标名 …… 数值」两列 grid；pointer-events:none
+     *  （CSS）不抢悬停，配色走主题 token 跟随明暗。tip 为 null 时不渲染。
+     *  第七轮：数值行可带 title（token 行放千分位精确值）；第七轮修复：可再带 exact
+     *  （浮层里可见的精确值片段），紧凑显示与精确值同时可读。 */
+    function ChartTip({ tip }) {
+      if (tip === null || tip === undefined) return null
+      const rows = Array.isArray(tip.rows) ? tip.rows : []
+      return h('div', {
+        className: 'uq-tip',
+        role: 'tooltip',
+        style: {
+          left: tip.left + 'px',
+          top: tip.top + 'px',
+          maxHeight: tip.maxHeight === undefined ? undefined : tip.maxHeight + 'px',
+        },
+      },
+        h('div', { className: 'uq-tip-title' }, tip.title),
+        rows.map((row, index) => h('div', { key: index, className: 'uq-tip-row' },
+          h('span', { className: 'uq-tip-label' }, row.label),
+          h('span', { className: 'uq-tip-value', title: row.title },
+            row.value,
+            row.exact !== undefined && h('span', { className: 'uq-tip-exact' }, row.exact)))))
+    }
+    /** 浮层宿主：包住图表视口（滚动容器/ SVG），把浮层本身固定在最上层。 */
+    const tipHost = (tipCtl, ...children) => h('div', tipCtl.hostProps, ...children, h(ChartTip, { tip: tipCtl.tip }))
+
+    /** 柱状图（功能 7 / 第五轮）：dimensions.day（key 升序），每根柱自底向上按当日
+     *  各模型 token 占比堆叠，模型颜色取全窗口稳定映射（orderedModelsOf → catColor）；
+     *  图例可点显隐（与折线图共用 hidden 状态），tooltip 列当日合计与各模型明细；
+     *  当日没有模型明细时退化为单色整柱。日组过密时加宽画布横轴滚动（RB-f1），
+     *  坐标轴与空态规则不变。 */
+    function BarChartSvg({ t, days, hidden, onToggleModel, label }) {
+      const tipCtl = useChartTip()
+      const data = days
+      if (data.length === 0) return chartEmpty(t)
+      const hiddenSet = hidden ?? new Set()
+      const models = orderedModelsOf(data)
+      const colors = modelColorsOf(models)
+      const visible = models.filter((model) => !hiddenSet.has(model))
+      const allHidden = models.length > 0 && visible.length === 0
+      const innerH = CHART_H - CHART_PAD.top - CHART_PAD.bottom
+      // RB-f1：日组过密时加宽画布、容器横轴滚动——下限布局保证柱宽 ≥2px、
+      // 相邻日组间距 ≥4px（最小日距 3+4=7px），任何日数下都不相压；日数少时
+      // width=CHART_W，行为与原先一致。
+      const width = Math.max(CHART_W, Math.ceil(data.length * 7 + CHART_PAD.left + CHART_PAD.right))
+      const plotW = width - CHART_PAD.left - CHART_PAD.right
+      const slot = plotW / data.length
+      const barW = Math.max(2, Math.min(slot * 0.72, 12))
+      /** 一根柱的可见分段（自底向上）：按全窗口模型顺序堆叠。仅当该行完全没有
+       *  模型明细（无 models 或模型桶全为 0）时才退化为单色整柱——图例隐藏掉的
+       *  模型不会以整柱形式重新出现。 */
+      const segmentsOf = (row) => {
+        const buckets = Array.isArray(row.models) ? row.models : []
+        const segments = []
+        for (const model of visible) {
+          const sub = buckets.find((entry) => entry.key === model)
+          const value = sub ? totalOf(sub) : 0
+          if (value > 0) segments.push({ model, value })
+        }
+        const hasDetail = buckets.some((sub) => totalOf(sub) > 0)
+        if (!hasDetail) {
+          const value = barValueOf(row)
+          if (value > 0) segments.push({ model: null, value })
+        }
+        return segments
+      }
+      const stacks = data.map(segmentsOf)
+      const max = niceCeil(Math.max(1, ...stacks.map((segments) => segments.reduce((sum, segment) => sum + segment.value, 0))))
+      const xOf = (i) => CHART_PAD.left + slot * (i + 0.5)
+      const topOf = CHART_PAD.top + innerH
+      /** tooltip 内容（第六轮结构化多行）：标题 = 日期，其后一行当日合计、
+       *  再逐模型一行 tokens 与占比；口径始终是当日全量（含图例隐藏项）。
+       *  第七轮：token 数值紧凑显示（K/M）；第七轮修复：浮层里同时给括号精确值。 */
+      const tipOf = (row) => {
+        const total = barValueOf(row)
+        const buckets = Array.isArray(row.models) ? row.models : []
+        const rows = [tipTokenRow(t, t('chartMetricTokens'), total)]
+        for (const sub of buckets) {
+          const value = totalOf(sub)
+          if (value <= 0) continue
+          const compactText = fmtTokensCompact(value)
+          const exactText = fmtExact(value)
+          const modelRow = {
+            label: sub.key,
+            value: compactText + ' · ' + pct(total > 0 ? value / total : undefined),
+            title: exactText,
+          }
+          if (compactText !== exactText) modelRow.exact = t('parenOpen') + exactText + t('parenClose')
+          rows.push(modelRow)
+        }
+        return { title: row.key, rows }
+      }
+      const bars = []
+      for (let i = 0; i < data.length; i += 1) {
+        const row = data[i]
+        const segments = stacks[i]
+        let acc = 0
+        segments.forEach((segment, index) => {
+          const hgt = innerH * (segment.value / max)
+          bars.push(h('rect', {
+            key: row.key + ':' + (segment.model ?? 'total'),
+            x: xOf(i) - barW / 2,
+            y: topOf - innerH * ((acc + segment.value) / max),
+            width: barW, height: Math.max(0, hgt),
+            // 仅最顶段圆角，堆叠接缝不留圆角裂缝。
+            rx: index === segments.length - 1 ? 1.5 : 0,
+            fill: segment.model === null ? catColor(0) : (colors.get(segment.model) ?? catColor(0)),
+            // 第七轮修复（↔ RA-F1）：图形元素带含千分位精确值的 aria-label（读屏可达）。
+            'aria-label': (segment.model ?? t('chartMetricTokens')) + ': ' + fmtExact(segment.value),
+          }))
+          acc += segment.value
+        })
+        // 透明覆盖层：整柱浮层（当日合计 + 各模型明细），避免分段只报局部值。
+        bars.push(h('rect', {
+          key: row.key + ':hit',
+          x: xOf(i) - barW / 2, y: CHART_PAD.top,
+          width: barW, height: innerH, fill: 'transparent',
+          'aria-label': row.key + ' ' + t('chartMetricTokens') + ': ' + fmtExact(barValueOf(row)),
+          onMouseMove: (event) => {
+            const content = tipOf(row)
+            tipCtl.show(event, content.title, content.rows)
+          },
+        }))
+      }
+      const legend = models.length > 0 && h('div', { className: 'uq-chart-legend' },
+        models.map((model) => h('button', {
+          key: model,
+          className: 'uq-legend-item' + (hiddenSet.has(model) ? ' uq-legend-off' : ''),
+          title: t('legendToggleHint') + ': ' + model,
+          'aria-pressed': !hiddenSet.has(model),
+          onClick: () => onToggleModel(model),
+        },
+          h('i', { className: 'uq-legend-swatch', style: { background: colors.get(model) } }),
+          h('span', { className: 'uq-legend-text' }, model))))
+      return h('div', null,
+        // 一行可见小字标明系列口径（复用 chartMetricTokens，与 tooltip 同文案）。
+        h('p', { className: 'uq-chart-caption' }, t('chartMetricTokens')),
+        legend,
+        allHidden ? h('p', { className: 'uq-note' }, t('legendAllHidden')) : tipHost(tipCtl,
+          h('div', { className: 'uq-chart-scroll' },
+            h('svg', {
+              viewBox: `0 0 ${width} ${CHART_H}`, width,
+              className: width > CHART_W ? 'uq-chart uq-chart-wide' : 'uq-chart',
+              role: 'img', 'aria-label': label,
+            },
+              h(YAxis, { max, format: fmtTokensCompact, width }),
+              h('line', { x1: CHART_PAD.left, y1: CHART_PAD.top, x2: CHART_PAD.left, y2: topOf, className: 'uq-axis' }),
+              bars,
+              h(XLabels, { data, xOf })))))
+    }
+
+    /** 折线图：dimensions.day[].models，一线一模型；图例点击显隐（≥2 模型才显示）。 */
+    function LineChartSvg({ t, days, hidden, onToggleModel, label }) {
+      const tipCtl = useChartTip()
+      const data = days
+      if (data.length === 0) return chartEmpty(t)
+      // 第五轮：模型顺序与柱状图共用（按总 token 降序），两图同一模型同色。
+      const models = orderedModelsOf(data)
+      // 第五轮修复：无模型桶 → 统一空态；有模型但全被图例隐藏 → 专门文案（数据仍在）。
+      const allHidden = models.length > 0 && models.every((model) => hidden.has(model))
+      const seriesOf = (model) => data.map((row, i) => {
+        const sub = (Array.isArray(row.models) ? row.models : []).find((entry) => entry.key === model)
+        return sub ? { i, v: totalOf(sub) } : null
+      })
+      let peak = 1
+      for (const model of models) {
+        if (hidden.has(model)) continue
+        for (const point of seriesOf(model)) if (point !== null && point.v > peak) peak = point.v
+      }
+      const max = niceCeil(peak)
+      const innerH = CHART_H - CHART_PAD.top - CHART_PAD.bottom
+      const xOf = xScaleOf(data)
+      const yOf = (v) => CHART_PAD.top + innerH * (1 - v / max)
+      const pathEls = []
+      const dotEls = []
+      models.forEach((model, mi) => {
+        if (hidden.has(model)) return
+        const color = catColor(mi)
+        let d = ''
+        let openSeg = false
+        for (const point of seriesOf(model)) {
+          if (point === null) { openSeg = false; continue }
+          const x = xOf(point.i)
+          const y = yOf(point.v)
+          d += (openSeg ? ' L ' : ' M ') + x.toFixed(2) + ' ' + y.toFixed(2)
+          openSeg = true
+          dotEls.push(h('circle', {
+            key: model + ':' + point.i, cx: x, cy: y, r: 2.5, fill: color,
+            // 第六轮浮层：标题 = 模型，其后一行日期、一行 tokens。
+            // 第七轮修复（↔ RA-F1）：浮层给括号精确值，圆点本身带含精确值的 aria-label。
+            'aria-label': model + ' ' + data[point.i].key + ': ' + fmtExact(point.v),
+            onMouseMove: (event) => tipCtl.show(event, model, [
+              { label: t('colTime'), value: data[point.i].key },
+              tipTokenRow(t, t('chartMetricTokens'), point.v),
+            ]),
+          }))
+        }
+        if (d !== '') pathEls.push(h('path', { key: model, d, fill: 'none', stroke: color, strokeWidth: 2 }))
+      })
+      return h('div', null,
+        // 单模型不占一行图例；但全部隐藏时必须保留图例，否则无法点回（RB5-F3）。
+        (models.length >= 2 || allHidden) && h('div', { className: 'uq-chart-legend' },
+          models.map((model, mi) => h('button', {
+            key: model,
+            className: 'uq-legend-item' + (hidden.has(model) ? ' uq-legend-off' : ''),
+            title: model, onClick: () => onToggleModel(model),
+            'aria-pressed': !hidden.has(model),
+          },
+            h('i', { className: 'uq-legend-swatch', style: { background: catColor(mi) } }),
+            h('span', { className: 'uq-legend-text' }, model)))),
+        models.length === 0 || allHidden ? (allHidden ? h('p', { className: 'uq-note' }, t('legendAllHidden')) : chartEmpty(t)) : tipHost(tipCtl,
+          h('svg', { viewBox: `0 0 ${CHART_W} ${CHART_H}`, className: 'uq-chart', role: 'img', 'aria-label': label },
+            h(YAxis, { max, format: fmtTokensCompact }),
+            h('line', { x1: CHART_PAD.left, y1: CHART_PAD.top, x2: CHART_PAD.left, y2: CHART_PAD.top + innerH, className: 'uq-axis' }),
+            pathEls, dotEls,
+            h(XLabels, { data, xOf }))))
+    }
+
+    /** 饼图：dimensions.model（可切 provider）；点击扇区下钻 row.models 子桶，再点收回。
+     *  labelOf 让调用方按维度本地化标签（如供应商「其他」→ Other，RB5-F5）。 */
+    function PieChartSvg({ t, rows, drill, canDrill, onDrill, label, labelOf }) {
+      const tipCtl = useChartTip()
+      const source = drill !== null ? (rows.find((row) => row.key === drill)?.models ?? []) : rows
+      const list = source
+        .map((row) => {
+          const rawLabel = labelOf !== undefined ? labelOf(row) : row.label
+          return { key: row.key, label: typeof rawLabel === 'string' && rawLabel !== '' ? rawLabel : String(row.key), value: totalOf(row) }
+        })
+        .filter((entry) => entry.value > 0)
+        .sort((a, b) => b.value - a.value)
+      if (list.length === 0) return chartEmpty(t)
+      const total = list.reduce((sum, entry) => sum + entry.value, 0)
+      const cx = CHART_W / 2
+      const cy = CHART_H / 2 - 4
+      const R = 84
+      const rad = (deg) => (deg * Math.PI) / 180
+      // 单扇区（仅一个桶，或最大 share ≥ 0.999 即圆心角 ≥ 359.64°）改用 <circle> 绘制：
+      // 整圆的 A 命令路径在部分渲染器上有退化/接缝风险；多扇区维持 A 命令。
+      // 逻辑探针：list.length === 1 或 share ≥ 0.999 时 slices[0] 必为 circle 元素。
+      const single = list.length === 1 || list[0].value / total >= 0.999
+      /** 第六轮浮层：标题 = 扇区名，其后 tokens 合计与占比两行（单扇区占比 100%）。
+       *  第七轮：tokens 紧凑显示（K/M）；第七轮修复：浮层里同时给括号精确值。 */
+      const tipOfSlice = (label, value, share) => ({
+        title: label,
+        rows: [
+          tipTokenRow(t, t('colTotal'), value),
+          { label: t('tipShare'), value: pct(share) },
+        ],
+      })
+      const slices = single
+        ? [h('circle', {
+            key: list[0].key, cx, cy, r: R,
+            fill: catColor(0),
+            stroke: 'var(--dsw-alias-bg-layer-1)',
+            strokeWidth: 1,
+            'aria-label': list[0].label + ': ' + fmtExact(list[0].value),
+            style: canDrill ? { cursor: 'pointer' } : undefined,
+            onClick: canDrill ? () => onDrill(list[0].key) : undefined,
+            onMouseMove: (event) => {
+              const content = tipOfSlice(list[0].label, list[0].value, 1)
+              tipCtl.show(event, content.title, content.rows)
+            },
+          })]
+        : (() => {
+            let angle = -90
+            return list.map((entry, i) => {
+        const a0 = angle
+        const a1 = angle + (entry.value / total) * 360
+        angle = a1
+        const x0 = cx + R * Math.cos(rad(a0))
+        const y0 = cy + R * Math.sin(rad(a0))
+        const x1 = cx + R * Math.cos(rad(a1))
+        const y1 = cy + R * Math.sin(rad(a1))
+        const share = entry.value / total
+        return h('path', {
+          key: entry.key,
+          d: 'M ' + cx + ' ' + cy
+            + ' L ' + x0.toFixed(2) + ' ' + y0.toFixed(2)
+            + ' A ' + R + ' ' + R + ' 0 ' + (a1 - a0 > 180 ? 1 : 0) + ' 1 ' + x1.toFixed(2) + ' ' + y1.toFixed(2)
+            + ' Z',
+          fill: catColor(i),
+          stroke: 'var(--dsw-alias-bg-layer-1)',
+          strokeWidth: 1,
+          'aria-label': entry.label + ': ' + fmtExact(entry.value),
+          style: canDrill ? { cursor: 'pointer' } : undefined,
+          onClick: canDrill ? () => onDrill(entry.key) : undefined,
+          onMouseMove: (event) => {
+            const content = tipOfSlice(entry.label, entry.value, share)
+            tipCtl.show(event, content.title, content.rows)
+          },
+        })
+            })
+          })()
+      return h('div', null,
+        drill !== null && h('button', { className: 'uq-link-btn', style: { marginBottom: '6px' }, onClick: () => onDrill(null) }, t('chartBack')),
+        tipHost(tipCtl,
+          h('svg', { viewBox: `0 0 ${CHART_W} ${CHART_H}`, className: 'uq-chart', role: 'img', 'aria-label': label },
+            slices,
+            // 第七轮修复（↔ F5）：圆心合计是紧凑值，SVG <text> 的 title 属性不显示原生提示，
+            // 因此把千分位精确值放进 aria-label，并让圆心悬停走统一浮层（HTML 浮层里的
+            // title 才真的会显示）。
+            h('text', {
+              x: cx, y: cy - 2, textAnchor: 'middle',
+              style: { fill: 'var(--dsw-alias-label-primary)', fontSize: '16px', fontWeight: 600 },
+              'aria-label': t('chartTotal') + ': ' + fmtExact(total),
+              onMouseMove: (event) => tipCtl.show(event, t('chartTotal'), [
+                tipTokenRow(t, t('colTotal'), total),
+                { label: t('tipShare'), value: pct(1) },
+              ]),
+            }, fmtTokensCompact(total)),
+            h('text', { x: cx, y: cy + 14, textAnchor: 'middle', className: 'uq-axis-text' }, t('chartTotal')))),
+        h('div', { className: 'uq-chart-legend' },
+          list.map((entry, i) => h('button', {
+            key: entry.key,
+            className: 'uq-legend-item',
+            title: entry.label,
+            style: { cursor: canDrill ? 'pointer' : 'default' },
+            onClick: canDrill ? () => onDrill(entry.key) : undefined,
+          },
+            h('i', { className: 'uq-legend-swatch', style: { background: catColor(i) } }),
+            h('span', { className: 'uq-legend-text' }, entry.label + ' ' + pct(entry.value / total))))))
+    }
+
+    // 功能 7 热力图：GitHub 贡献图样式（周一起头的周列 × 周一~周日行，圆角小方块）。
+    // 第七轮：格子尺寸不再固定 11px，改成按窗口天数分档（见 heatSizeTierOf）。
+    const HEAT_TOP = 20
+    const HEAT_LEFT = 8
+    /** 窗口上限与 Host heatmapWindowOf 同源（371 天），防御性限制补零天数。 */
+    const HEAT_MAX_SPAN = 371 * 86400e3
+    const HEAT_MAX_DAYS = 372
+    /** 第七轮修复：热力图日级缓存上限（天）——旧 Host 场景下保留历史覆盖，超出按日期淘汰。 */
+    const HEAT_CACHE_MAX_DAYS = 800
+    /** 月份标签：短月名走 toLocaleDateString（zh「11月」/ en「Nov」）；解析失败退月数字。
+     *  年份不在这里硬塞：heatCellsOf 按「窗口跨度 > 90 天 / 跨年 / 1 月」决定是否加年份前缀。 */
+    const heatMonthName = (date) => {
+      try { return date.toLocaleDateString(undefined, { month: 'short' }) }
+      catch { return pad2(date.getMonth() + 1) }
+    }
+    /** 标签宽度估算：.uq-axis-text 是 10px 字号，拉丁/数字约 5.8px、CJK 约 10.4px。
+     *  文本无法同步量宽，取略偏保守的估值（实测「2026 11月」≈48-52px → 估 51px）；
+     *  画布宽度再按最大标签兜底，避免短窗口标签被根 <svg> 视口裁掉（见 heatCellsOf）。 */
+    const heatTextWidth = (text) => {
+      let width = 0
+      for (const char of String(text ?? '')) {
+        width += /[\u2e80-\u9fff\u3000-\u303f\uff01-\uff60]/.test(char) ? 10.4 : 5.8
+      }
+      return Math.ceil(width)
+    }
+    /** 标签左起安全边（HEAT_LEFT 之外再留 4px，标签永远不贴左边界）。 */
+    const HEAT_LABEL_GAP = 4
+    /** 数值防御：只认有限数字，其余一律视为「未提供」。 */
+    const finiteOr = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+    /**
+     * 第七轮：热力图格子尺寸随所选区间长短自适应——区间越短格子越大（当日/昨天/本周
+     * 放大到 20px，一眼可辨），越长越小（一年/371 天收成 8px，整图不无限变宽）。
+     * 分档：≤35 天 20px、≤100 天 14px、≤200 天 11px、其余 8px；间距（pitch）与圆角
+     * 同步缩放，行高/画布宽/图例全部取自同一档，不破版。
+     */
+    const HEAT_SIZE_TIERS = [
+      { maxDays: 35, cell: 20 },
+      { maxDays: 100, cell: 14 },
+      { maxDays: 200, cell: 11 },
+      { maxDays: Infinity, cell: 8 },
+    ]
+    const heatSizeTierOf = (dayCount) => {
+      const count = Math.max(0, finiteOr(dayCount) ?? 0)
+      const tier = HEAT_SIZE_TIERS.find((entry) => count <= entry.maxDays) ?? HEAT_SIZE_TIERS[HEAT_SIZE_TIERS.length - 1]
+      // 大格留 3px 缝（方块边界更清晰），小格留 2px（长窗口更紧凑）。
+      return { cell: tier.cell, pitch: tier.cell + (tier.cell >= 20 ? 3 : 2), rx: tier.cell >= 14 ? 3 : 2 }
+    }
+    /**
+     * 热力图窗口解析（半开区间 [from, to)，毫秒 epoch）：
+     * 1) 优先快照 heatmapWindow（Host 唯一真相源，第六轮由独立的 hfrom/hto 决定；
+     *    clamped 原样透传）；
+     * 2) 快照缺字段/字段非法时按热力图自己的生效区间（heatWindowFor 的结果，注意不是
+     *    顶部时间筛选）本地推算，与 Host heatmapWindowOf 同口径：
+     *    end = min(to ?? 明日 0 时, 明日 0 时)；start = from ?? end 前 12 个月；
+     *    跨度超 371 天截断到最近 371 天并置 clamped；逆区间归一为零宽 [end, end)；
+     * 3) 无区间（自定义两端都空）回退最近 12 个月 [当月-11 月 1 日, 明日 0 时)。
+     */
+    const heatWindowOf = (heatWindow, range, now) => {
+      const base = finiteOr(now) ?? Date.now()
+      const today = new Date(base)
+      const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+      const snapshot = heatWindow !== null && typeof heatWindow === 'object' ? heatWindow : null
+      const snapshotFrom = snapshot !== null ? finiteOr(snapshot.from) : undefined
+      const snapshotTo = snapshot !== null ? finiteOr(snapshot.to) : undefined
+      if (snapshotFrom !== undefined && snapshotTo !== undefined && snapshotTo >= snapshotFrom) {
+        return { from: snapshotFrom, to: snapshotTo, clamped: snapshot.clamped === true }
+      }
+      const active = range !== null && typeof range === 'object' ? range : null
+      const rangeFrom = active !== null ? finiteOr(active.from) : undefined
+      const rangeTo = active !== null ? finiteOr(active.to) : undefined
+      if (rangeFrom === undefined && rangeTo === undefined) {
+        return { from: new Date(today.getFullYear(), today.getMonth() - 11, 1).getTime(), to: tomorrow, clamped: false }
+      }
+      const end = Math.min(rangeTo ?? tomorrow, tomorrow)
+      // 与 Host 一致：按日历月回退 12 个月（不做月末钳制，跨月溢出语义与 Host 相同）。
+      const endDate = new Date(end)
+      let start = rangeFrom ?? new Date(endDate.getFullYear(), endDate.getMonth() - 12, endDate.getDate()).getTime()
+      let clamped = false
+      if (start < end - HEAT_MAX_SPAN) {
+        start = end - HEAT_MAX_SPAN
+        clamped = true
+      }
+      if (start > end) start = end
+      return { from: start, to: end, clamped }
+    }
+    /**
+     * 第七轮兜底①：把「本次实际请求的热力图窗口」按与 Host 同口径归一成半开区间
+     * {from, to, clamped}（end = min(to ?? 明日 0 时, 明日 0 时)，start = from ?? end
+     * 前 12 个月，跨度超 371 天截到最近 371 天）。range 为空/两端都缺 → null（不比较）。
+     */
+    const heatRequestWindowOf = (range, now) => {
+      const active = range !== null && typeof range === 'object' ? range : null
+      if (active === null) return null
+      const rangeFrom = finiteOr(active.from)
+      const rangeTo = finiteOr(active.to)
+      if (rangeFrom === undefined && rangeTo === undefined) return null
+      const base = finiteOr(now) ?? Date.now()
+      const today = new Date(base)
+      const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime()
+      const end = Math.min(rangeTo ?? tomorrow, tomorrow)
+      const endDate = new Date(end)
+      let start = rangeFrom ?? new Date(endDate.getFullYear(), endDate.getMonth() - 12, endDate.getDate()).getTime()
+      let clamped = false
+      if (start < end - HEAT_MAX_SPAN) {
+        start = end - HEAT_MAX_SPAN
+        clamped = true
+      }
+      if (start > end) start = end
+      return { from: start, to: end, clamped }
+    }
+    /**
+     * 第七轮兜底②（重点）：旧 Host 会忽略 hfrom/hto，heatmapWindow 仍是顶部筛选
+     * 窗口（无筛选时是近 12 个月）。拿到快照后比较「请求窗口」与「快照窗口」：
+     * - 请求没带窗口（range 为空）→ mode 'host'：按快照窗口渲染；
+     * - 两者一致（当前 Host 已支持独立范围）→ mode 'host'；
+     * - 不一致（旧 Host）→ mode 'local'：window = 请求窗口，渲染时再按「请求窗口 ∩
+     *   缓存覆盖」裁剪（heatCoverageCropOf），覆盖不到的日期不画格。
+     * 返回 { mode, window }：window 只在 local 路径有值（请求窗口，含 clamped）。
+     */
+    const heatFallbackOf = (snapshotHeatWindow, requestRange, now) => {
+      const request = heatRequestWindowOf(requestRange, now)
+      if (request === null) return { mode: 'host', window: null }
+      const snapshot = snapshotHeatWindow !== null && typeof snapshotHeatWindow === 'object' ? snapshotHeatWindow : null
+      const snapshotFrom = snapshot !== null ? finiteOr(snapshot.from) : undefined
+      const snapshotTo = snapshot !== null ? finiteOr(snapshot.to) : undefined
+      // 快照没有窗口字段（更老的 Host）：无从比较，只能按请求窗口本地铺格。
+      if (snapshotFrom === undefined || snapshotTo === undefined) return { mode: 'local', window: request }
+      if (snapshotFrom === request.from && snapshotTo === request.to) return { mode: 'host', window: null }
+      return { mode: 'local', window: request }
+    }
+    /**
+     * 第七轮修复（↔ 审者 findings F1）：旧 Host 下「未覆盖日」不能当零用量画。
+     * 覆盖区间表：把 [from, to) 并入按起点排序的区间表，重叠/相邻的合并（半开区间，
+     * item.from <= last.to 即视为相接）。
+     */
+    const heatCoverageAdd = (intervals, from, to) => {
+      if (!(to > from)) return intervals
+      const list = [...(Array.isArray(intervals) ? intervals : []), { from, to }].sort((left, right) => left.from - right.from)
+      const merged = []
+      for (const item of list) {
+        const last = merged[merged.length - 1]
+        if (last !== undefined && item.from <= last.to) last.to = Math.max(last.to, item.to)
+        else merged.push({ from: item.from, to: item.to })
+      }
+      return merged
+    }
+    /** 日级缓存初始化（Page 用 useRef 持有，重挂载即重置）。 */
+    const heatCacheInit = () => ({ days: new Map(), order: [], coverage: [] })
+    /**
+     * 第七轮修复（↔ F1b）：把每次快照返回的 heatmap 条目与宣告的 heatmapWindow 并入缓存——
+     * - 条目按 dayKey 覆盖写入（新快照更权威）；
+     * - 宣告窗口并入覆盖区间：该窗口内的缺失日 = 真实零用量，可以安全裁剪出来；
+     * - 日级上限 HEAT_CACHE_MAX_DAYS（超出按日期淘汰最旧）、覆盖区间最多 32 段。
+     * 旧 Host 忽略 hfrom/hto 时，点击某日格会让它只回 1 天窗口；缓存保留此前窗口的覆盖，
+     * 热力图不会塌缩成一天。Host 升级后窗口与请求一致，渲染改走快照、缓存不参与。
+     */
+    const heatCacheMerge = (cache, entries, heatWindow) => {
+      if (cache === null || typeof cache !== 'object') return cache
+      if (!(cache.days instanceof Map)) cache.days = new Map()
+      if (!Array.isArray(cache.order)) cache.order = []
+      if (!Array.isArray(cache.coverage)) cache.coverage = []
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        if (entry === null || typeof entry !== 'object' || typeof entry.d !== 'string') continue
+        if (!cache.days.has(entry.d)) cache.order.push(entry.d)
+        cache.days.set(entry.d, {
+          tokens: Math.max(0, finiteOr(entry.tokens) ?? 0),
+          requests: Math.max(0, finiteOr(entry.requests) ?? 0),
+        })
+      }
+      const snapshot = heatWindow !== null && typeof heatWindow === 'object' ? heatWindow : null
+      const from = snapshot !== null ? finiteOr(snapshot.from) : undefined
+      const to = snapshot !== null ? finiteOr(snapshot.to) : undefined
+      if (from !== undefined && to !== undefined) cache.coverage = heatCoverageAdd(cache.coverage, from, to)
+      if (cache.order.length > HEAT_CACHE_MAX_DAYS) {
+        const keep = new Set([...cache.order].sort().slice(-HEAT_CACHE_MAX_DAYS))
+        for (const key of cache.order) if (!keep.has(key)) cache.days.delete(key)
+        cache.order = [...keep].sort()
+      }
+      if (cache.coverage.length > 32) cache.coverage = cache.coverage.slice(-32)
+      return cache
+    }
+    /**
+     * 第七轮修复（↔ F1a）：兜底态渲染窗口 = 请求窗口 ∩ 缓存覆盖——保证画出来的每一格
+     * 都有 Host 数据；覆盖不到的日期不画格（而不是画成 0 假装无用量）。多段相交时取
+     * 跨度最大的连通片段（同跨度取更晚的一段）。无覆盖 → null（调用方只给提示）。
+     */
+    const heatCoverageCropOf = (request, intervals) => {
+      const active = request !== null && typeof request === 'object' ? request : null
+      if (active === null) return null
+      let best = null
+      for (const item of Array.isArray(intervals) ? intervals : []) {
+        const from = Math.max(active.from, finiteOr(item?.from) ?? active.from)
+        const to = Math.min(active.to, finiteOr(item?.to) ?? active.to)
+        if (!(to > from)) continue
+        const candidate = { from: startOfDay(from), to: startOfDay(to) }
+        if (!(candidate.to > candidate.from)) continue
+        if (best === null
+          || candidate.to - candidate.from > best.to - best.from
+          || (candidate.to - candidate.from === best.to - best.from && candidate.to > best.to)) best = candidate
+      }
+      return best
+    }
+    /** 缓存里落在窗口内的条目（heatCellsOf 再补零：缓存缺失日 = 真实零用量）。 */
+    const heatCacheEntriesOf = (cache, window) => {
+      const out = []
+      if (cache === null || typeof cache !== 'object' || !(cache.days instanceof Map)) return out
+      if (window === null || typeof window !== 'object') return out
+      const fromKey = fmtDay(window.from)
+      const toKey = fmtDay(window.to)
+      for (const [key, day] of cache.days) {
+        if (key < fromKey || key >= toKey) continue
+        out.push({ d: key, tokens: day.tokens, requests: day.requests })
+      }
+      return out
+    }
+    /** 覆盖区间的总跨度（min from / max to）——请求窗口与覆盖完全不相交时用它说明
+     *  「Host 实际给了哪一段」；无覆盖 → null。 */
+    const heatCoverageSpanOf = (intervals) => {
+      let from
+      let to
+      for (const item of Array.isArray(intervals) ? intervals : []) {
+        const itemFrom = finiteOr(item?.from)
+        const itemTo = finiteOr(item?.to)
+        if (itemFrom === undefined || itemTo === undefined || !(itemTo > itemFrom)) continue
+        if (from === undefined || itemFrom < from) from = itemFrom
+        if (to === undefined || itemTo > to) to = itemTo
+      }
+      return from === undefined || to === undefined ? null : { from, to }
+    }
+    /**
+     * snap.heatmap（仅含数据日）+ 窗口 → 完整逐日日格（前端补零）：窗口由
+     * heatWindowOf 决定（快照优先，来自热力图独立范围；缺字段回退该范围本地推算，
+     * 再无区间回退最近 12 个月），与 Host buildHeatmap 同口径。按半开窗口铺满
+     * 日历日：本窗口触及的日历日全出格（首日从 0 时算、末日按 to 是否 0 点决定
+     * 是否计入），逆/零宽窗口得 0 格。tokens 仅在窗口内非零日上做四分位分档：
+     * 1..4 档取单一蓝色相由浅到深的色阶，0 档 = 当日无消耗 → 不填色（仅细描边）。
+     * col/row 按周一打头布局。
+     */
+    const heatCellsOf = (entries, heatWindow) => {
+      const { from, to, clamped } = heatWindow
+      const byDay = new Map()
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        if (entry !== null && typeof entry === 'object' && typeof entry.d === 'string') byDay.set(entry.d, entry)
+      }
+      const days = []
+      const startDay = startOfDay(from)
+      const toDay = startOfDay(to)
+      const endDay = toDay === to ? toDay : addDays(toDay, 1)
+      // 零宽/逆窗口（Host 会把全未来区间归一化成 from === to）不铺任何格子。
+      for (let time = startDay; to > from && time < endDay && days.length < HEAT_MAX_DAYS; time = addDays(time, 1)) {
+        const key = fmtDay(time)
+        const entry = byDay.get(key)
+        days.push({ key, tokens: Math.max(0, entry?.tokens ?? 0), requests: Math.max(0, entry?.requests ?? 0) })
+      }
+      const values = days.map((day) => day.tokens).filter((value) => value > 0).sort((a, b) => a - b)
+      const quartile = (p) => values.length === 0 ? 0 : values[Math.min(values.length - 1, Math.floor(values.length * p))]
+      const b0 = quartile(0.25)
+      const b1 = quartile(0.5)
+      const b2 = quartile(0.75)
+      const levelOf = (tokens) => tokens <= 0 ? 0 : tokens >= b2 ? 4 : tokens >= b1 ? 3 : tokens >= b0 ? 2 : 1
+      const offset = (new Date(startDay).getDay() + 6) % 7
+      // 第七轮：格子尺寸/间距按窗口天数分档（见 heatSizeTierOf），标签、画布宽与行高同步。
+      const metrics = heatSizeTierOf(days.length)
+      let cols = 0
+      for (let i = 0; i < days.length; i += 1) {
+        days[i].col = Math.floor((i + offset) / 7)
+        days[i].row = (i + offset) % 7
+        days[i].level = levelOf(days[i].tokens)
+        if (days[i].col + 1 > cols) cols = days[i].col + 1
+      }
+      // 月份标签：窗口内每个自然月的首格标一次。起始月不完整（不是 1 号起）且后面还有
+      // 其他月份时，把标签位让给紧随其后的完整月份——半年/一年视图不再因 5 月占位而丢 6 月。
+      // 标签按估算宽度避让：挤不下先退成「仅月份」，仍挤才跳过且不占用后续月份位；首标签只在
+      // 窗口跨度 > 90 天或跨年时带年份（短窗口的「11月」更窄，不容易被 SVG 视口裁掉）。
+      const months = []
+      let monthSeen = ''
+      for (const day of days) {
+        const month = day.key.slice(0, 7)
+        if (month === monthSeen) continue
+        monthSeen = month
+        months.push({ month, day })
+      }
+      // 窗口首月不是从 1 号开始 → 视为不完整月份，只有在它是唯一月份时才给它标签。
+      const firstIsPartial = days.length > 0 && days[0].key.slice(8, 10) !== '01'
+      const candidates = firstIsPartial && months.length > 1 ? months.slice(1) : months
+      const startYear = days.length > 0 ? Number(days[0].key.slice(0, 4)) : 0
+      const labels = []
+      let lastRight = -Infinity
+      let lastLabelYear = null
+      for (let index = 0; index < candidates.length; index += 1) {
+        const candidate = candidates[index]
+        const parts = candidate.day.key.split('-')
+        const monthDate = new Date(Number(parts[0]), Number(parts[1]) - 1, 1)
+        const monthOnly = heatMonthName(monthDate)
+        const yearChanged = lastLabelYear !== null && monthDate.getFullYear() !== lastLabelYear
+        const withYear = labels.length === 0
+          ? (monthDate.getFullYear() !== startYear || days.length > 90)
+          : (monthDate.getMonth() === 0 || yearChanged)
+        // 左起至少留 4px：HEAT_LEFT 收窄时标签也不会贴死左边界（首标签靠左锚定，左侧不裁）。
+        const columnX = Math.max(4, HEAT_LEFT + candidate.day.col * metrics.pitch)
+        // 右邻月份首格的 x：标签若顶到它就跟它错开几像素（左移最多到 4px），既不丢月也不压字。
+        const nextX = index + 1 < candidates.length
+          ? Math.max(4, HEAT_LEFT + candidates[index + 1].day.col * metrics.pitch)
+          : Infinity
+        // 避让阶梯：完整标签留 4px → 仅月份留 4px → 完整标签紧贴 → 仅月份紧贴；四档都
+        // 放不下才跳过，且不占用后续月份的位置（跳过但不消费该月）。
+        const variants = withYear ? [parts[0] + ' ' + monthOnly, monthOnly] : [monthOnly]
+        const attempts = [
+          ...variants.map((text) => ({ text, gap: HEAT_LABEL_GAP })),
+          ...variants.map((text) => ({ text, gap: 0 })),
+        ]
+        let placed = null
+        for (const attempt of attempts) {
+          const width = heatTextWidth(attempt.text)
+          let x = columnX
+          if (x + width + attempt.gap > nextX) x = Math.max(4, nextX - width - attempt.gap)
+          if (x < lastRight + attempt.gap) continue
+          placed = { x, width, text: attempt.text }
+          break
+        }
+        if (placed === null) continue
+        labels.push({ key: candidate.month, x: placed.x, text: placed.text, width: placed.width })
+        lastRight = placed.x + placed.width
+        lastLabelYear = monthDate.getFullYear()
+      }
+      // 画布宽度取「日格宽」与「最右标签宽」的较大者：短窗口（当日/昨天/本周）的
+      // 月份标签因此完整落在视口内，不再被根 <svg> 的默认 overflow:hidden 裁成「202」。
+      const gridWidth = HEAT_LEFT + cols * metrics.pitch + 4
+      const labelRight = labels.reduce((right, label) => Math.max(right, label.x + label.width), 0)
+      return {
+        days, labels, clamped, metrics,
+        // 第四轮图例用：四分位分档阈值（无正用量日时 null），供各档 token 区间文案。
+        bounds: values.length > 0 ? { b0, b1, b2 } : null,
+        width: Math.max(gridWidth, labelRight + 4),
+        height: HEAT_TOP + 7 * metrics.pitch + 4,
+      }
+    }
+    /**
+     * 第四轮热力图图例：无色 = 无用量、4 个档位色块（--uq-heat-1..4）、「少 → 多」走向。
+     * 档位区间由当前窗口的四分位阈值反推（levelOf：≥b2 → 4，≥b1 → 3，≥b0 → 2，
+     * 其余正用量 → 1，即 1..b0-1 / [b0,b1) / [b1,b2) / [b2,+∞)）；某档没有可达区间
+     * （阈值并列，如窗口只有一天数据）或整个窗口没有正用量时，该档 title/aria 说明「暂无数据」。
+     */
+    const heatLevelRangeOf = (bounds, level) => {
+      if (bounds === null) return null
+      if (level === 1) return { from: 1, to: bounds.b0 - 1 }
+      if (level === 2) return { from: bounds.b0, to: bounds.b1 - 1 }
+      if (level === 3) return { from: bounds.b1, to: bounds.b2 - 1 }
+      return { from: bounds.b2, to: undefined }
+    }
+    const heatLevelTextOf = (t, bounds, level) => {
+      const range = heatLevelRangeOf(bounds, level)
+      if (range === null || (range.to !== undefined && range.to < range.from)) return t('heatNoData')
+      const compactText = range.to === undefined
+        ? t('heatRangeTop', { from: fmtTokensCompact(range.from) })
+        : t('heatRange', { from: fmtTokensCompact(range.from), to: fmtTokensCompact(range.to) })
+      // 第七轮修复（↔ RA-F2）：title/aria 里补千分位精确区间（可见档位行保持紧凑不拥挤）。
+      const compactRange = range.to === undefined
+        ? fmtTokensCompact(range.from) + '+' : fmtTokensCompact(range.from) + '–' + fmtTokensCompact(range.to)
+      const exactRange = range.to === undefined
+        ? fmtExact(range.from) + '+' : fmtExact(range.from) + '–' + fmtExact(range.to)
+      const text = compactRange === exactRange
+        ? compactText
+        : compactText + t('parenOpen') + exactRange + t('parenClose')
+      return t('heatLevelLabel', { n: level, range: text })
+    }
+    /** 可见档位文字（t6）：把四档区间拼成一行（沿用 heatLevelRangeOf + fmtTokensCompact
+     *  紧凑数值，如「1–19 · 20–29 · 30–39 · 40+」），跳过阈值并列导致的不可达档；整个
+     *  窗口没有正用量（bounds === null）或四档都不可达时返回 null，调用方显示「暂无数据」。
+     *  第七轮修复（↔ RA-F2 / t7）：exact=true 时改用 fmtExact 拼千分位精确区间——可见行
+     *  仍用紧凑值（不拥挤），同一函数产出精确串挂到该行的 hover title 上。 */
+    const heatBandsTextOf = (bounds, exact = false) => {
+      if (bounds === null) return null
+      const format = exact === true ? fmtExact : fmtTokensCompact
+      const parts = []
+      for (const level of [1, 2, 3, 4]) {
+        const range = heatLevelRangeOf(bounds, level)
+        if (range === null || (range.to !== undefined && range.to < range.from)) continue
+        parts.push(range.to === undefined ? format(range.from) + '+' : format(range.from) + '–' + format(range.to))
+      }
+      return parts.length > 0 ? parts.join(' · ') : null
+    }
+    /** 热力图图例（t6 打磨）：一行色块（无色 + 4 档，色块统一描边同尺寸）+ 方向说明，
+     *  其下一行可见文字列出四档 token 区间（无数据说明「暂无数据」）；hover title/aria 保留。
+     *  第七轮修复：可见档位行保持紧凑，title 换成千分位精确区间（阈值 >999 时可读精确值）。 */
+    const heatLegend = (t, bounds) => {
+      const bands = heatBandsTextOf(bounds)
+      const bandsExact = heatBandsTextOf(bounds, true)
+      return h('div', null,
+        h('div', { className: 'uq-heat-legend' },
+          h('span', { className: 'uq-heat-legend-item', role: 'img', title: t('heatNoUse'), 'aria-label': t('heatNoUse') },
+            h('i', { className: 'uq-heat-swatch uq-heat-swatch-empty', 'aria-hidden': true }),
+            h('span', null, t('heatNoUse'))),
+          [1, 2, 3, 4].map((level) => {
+            const label = heatLevelTextOf(t, bounds, level)
+            return h('span', {
+              key: level, className: 'uq-heat-legend-item', role: 'img',
+              title: label, 'aria-label': label,
+            }, h('i', { className: 'uq-heat-swatch', style: { background: `var(--uq-heat-${level})` }, 'aria-hidden': true }))
+          }),
+          h('span', { className: 'uq-heat-legend-dir' }, t('heatScale'))),
+        h('p', {
+          className: 'uq-note uq-heat-bands',
+          title: bandsExact === null ? undefined : t('heatBands', { bands: bandsExact }),
+        }, bands === null ? t('heatNoData') : t('heatBands', { bands })))
+    }
+    /** 热力图范围选择（第六轮）：当月 / 最近三个月 / 最近半年 / 自定义（两个 date
+     *  输入，起日 00:00 ~ 止日次日 00:00 半开；from ≥ to 前端拦截并提示）。它与顶部
+     *  时间筛选相互独立，切换后由 Page 的 heatKey effect 立即重拉快照。
+     *  打磨轮：自定义清空/非法时热力图按默认档「最近三个月」出图（按钮高亮与
+     *  aria-pressed 都跟随生效档），自定义输入框保留以便继续修正，并给出回退提示。 */
+    function HeatRangeBar({ t, heat }) {
+      if (heat === undefined || heat === null) return null
+      const active = (id) => heat.preset === id
+      return h('div', { className: 'uq-heat-range', role: 'group', 'aria-label': t('heatRangeLabel') },
+        h('span', { className: 'uq-dim' }, t('heatRangeLabel')),
+        h('div', { className: 'uq-heat-range-tabs' },
+          HEAT_RANGE_PRESETS.map((preset) => h('button', {
+            key: preset.id,
+            className: 'uq-tab' + (active(preset.id) ? ' uq-tab-active' : ''),
+            'aria-pressed': active(preset.id),
+            onClick: () => heat.select(preset.id),
+          }, t(preset.key)))),
+        heat.custom && h('div', { className: 'uq-heat-range-custom' },
+          h('input', {
+            className: 'uq-input', type: 'date', value: heat.from, 'aria-label': t('timeFrom'),
+            onChange: (event) => heat.setFrom(event.target.value),
+          }),
+          h('span', { className: 'uq-dim' }, '→'),
+          h('input', {
+            className: 'uq-input', type: 'date', value: heat.to, 'aria-label': t('timeTo'),
+            onChange: (event) => heat.setTo(event.target.value),
+          }),
+          h('span', { className: 'uq-dim uq-heat-range-hint' }, t('heatRangeHint')),
+          heat.fallback && h('span', { className: 'uq-heat-range-hint uq-note' }, t('heatFallbackHint')),
+          heat.error && h('span', { className: 'uq-time-error uq-heat-range-hint' }, t('heatRangeInvalid'))))
+    }
+    /** 热力图区块：横向滚动展示当前窗口日格。窗口优先取快照 heatmapWindow（Host 按
+     *  独立的 hfrom/hto 下发），缺字段回退本区块自己的范围换算（heatWindowFor），
+     *  与顶部时间筛选正交。第七轮：旧 Host 忽略 hfrom/hto 时按请求窗口本地切片补零
+     *  （heatFallbackOf），格子尺寸按窗口长短分档，点击把顶部时间筛选切到该日。
+     *  第七轮修复：兜底态渲染窗口裁到「请求窗口 ∩ 缓存覆盖」（heatCoverageCropOf），
+     *  覆盖不到的日期不画格、只给一行说明覆盖范围的提示，不再把未覆盖日画成零用量；
+     *  日级缓存（heatCacheMerge）让旧 Host 下点击某日导致窗口收窄时热力图不塌缩。
+     *  空日不填色（fill:transparent + 1px 主题描边，仍可悬停），有数据日取
+     *  --uq-heat-1..4（第六轮：单一蓝色相由浅到深的 4 级）；第四轮在标题下加档位色图例
+     *  （hover/aria 区间见 heatLevelTextOf），t6 再加一行可见档位文字（见 heatBandsTextOf），
+     *  窗口被 Host 截到 371 天时右上角小字提示，零宽窗口提示无日期；悬停日格显示统一
+     *  多行浮层（日期 / tokens / 请求数 / 点击提示）。
+     *  第七轮修复（↔ RA2-F1）：格子走 roving tabindex —— 整个网格只有 1 个 Tab 停靠点
+     *  （heatFocusDay 那格 tabIndex=0，其余 -1）；方向键/Home/End 在 svg 容器上处理，
+     *  移动后 effect 通过 [data-day] 把 DOM 焦点跟到新格子；Enter/Space 应用焦点日。
+     *  默认焦点日 = 窗口内的今天，今天不在窗口则取窗口最后一天；越界时钳到窗口边缘。 */
+    function HeatmapSvg({ t, entries, heatWindow, heat, onPickDay, heatCache }) {
+      const tipCtl = useChartTip()
+      const heatRange = heat !== undefined && heat !== null && heat.range !== undefined ? heat.range : null
+      /** 第七轮兜底：请求窗口与快照窗口不一致（旧 Host）时走本地路径。 */
+      const fallback = useMemo(
+        () => heatFallbackOf(heatWindow, heatRange, Date.now()),
+        [heatWindow, heatRange],
+      )
+      /** 第七轮修复：本地路径下把渲染窗口裁到「请求窗口 ∩ 缓存覆盖」。 */
+      const crop = useMemo(
+        () => (fallback.mode === 'local' ? heatCoverageCropOf(fallback.window, heatCache?.coverage) : null),
+        [fallback, heatCache],
+      )
+      /** 本地路径下从日级缓存取数（缓存缺失日才是真实零）；Host 路径以当前快照为准。 */
+      const renderedEntries = useMemo(
+        () => (fallback.mode === 'local' && crop !== null ? heatCacheEntriesOf(heatCache, crop) : entries),
+        [fallback, crop, entries, heatCache],
+      )
+      const viewWindow = crop !== null
+        ? { ...crop, clamped: fallback.window?.clamped === true }
+        // 本地路径且完全没有覆盖：不铺任何格（不把未知日画成零），只给说明覆盖范围的提示。
+        : fallback.mode === 'local'
+          ? { from: 0, to: 0, clamped: false }
+          : fallback.window ?? heatWindowOf(heatWindow, heatRange, Date.now())
+      const cells = useMemo(
+        () => heatCellsOf(renderedEntries, viewWindow),
+        [renderedEntries, crop, fallback, heatWindow, heatRange],
+      )
+      const metrics = cells.metrics
+      const pick = (dayKey) => { if (typeof onPickDay === 'function') onPickDay(dayKey) }
+      /** 第七轮修复（↔ RA2-F1）：roving tabindex 的焦点日（null = 还没移动过，用默认值）。 */
+      const [heatFocusDay, setHeatFocusDay] = useState(null)
+      const gridRef = useRef(null)
+      const days = cells.days
+      const todayKey = fmtDay(Date.now())
+      /** 焦点日解析：在窗口内原样用；越界（快照刷新/切范围后原日消失）钳到窗口首/末；
+       *  首次渲染用「窗口内的今天，否则窗口最后一天」。 */
+      const focusDayKey = (() => {
+        if (days.length === 0) return null
+        if (heatFocusDay !== null && days.some((day) => day.key === heatFocusDay)) return heatFocusDay
+        if (heatFocusDay !== null) return heatFocusDay < days[0].key ? days[0].key : days[days.length - 1].key
+        return days.some((day) => day.key === todayKey) ? todayKey : days[days.length - 1].key
+      })()
+      /** 键盘移动后把 DOM 焦点跟到新格子（roving tabindex 的标准做法）。 */
+      useEffect(() => {
+        if (heatFocusDay === null) return
+        const grid = gridRef.current
+        if (grid === null || grid === undefined || typeof grid.querySelector !== 'function') return
+        const target = grid.querySelector('[data-day="' + heatFocusDay + '"]')
+        if (target === null || target === undefined || typeof target.focus !== 'function') return
+        target.focus()
+      }, [heatFocusDay])
+      /** 网格容器上的键盘处理：←/→ 改一天、↑/↓ 改一周、Home/End 到首末、Enter/Space 应用。 */
+      const onGridKeyDown = (event) => {
+        const key = event?.key
+        if (key === undefined || days.length === 0) return
+        const prevent = () => { if (typeof event.preventDefault === 'function') event.preventDefault() }
+        if (key === 'Enter' || key === ' ') {
+          prevent()
+          if (focusDayKey === null) return
+          // 首次直接回车时把默认焦点日固化成状态，后续窗口变化仍能保持该焦点日。
+          setHeatFocusDay(focusDayKey)
+          pick(focusDayKey)
+          return
+        }
+        if (key === 'Home' || key === 'End') {
+          prevent()
+          setHeatFocusDay(key === 'Home' ? days[0].key : days[days.length - 1].key)
+          return
+        }
+        const step = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : key === 'ArrowUp' ? -7 : key === 'ArrowDown' ? 7 : 0
+        if (step === 0) return
+        prevent()
+        const index = days.findIndex((day) => day.key === focusDayKey)
+        const from = index < 0 ? days.length - 1 : index
+        const next = Math.min(days.length - 1, Math.max(0, from + step))
+        if (days[next].key !== focusDayKey) setHeatFocusDay(days[next].key)
+      }
+      /** 提示文案：本地路径下说明「Host 实际给了哪段数据」；无权判断覆盖时退回通用提示。 */
+      const staleHint = (() => {
+        if (fallback.mode !== 'local') return null
+        if (crop === null) {
+          // 请求窗口与覆盖完全不相交：用覆盖总跨度说明 Host 到底给了哪一段。
+          const span = heatCoverageSpanOf(heatCache?.coverage)
+          return span === null
+            ? t('heatHostStale')
+            : t('heatHostCoverage', { from: fmtDay(span.from), to: fmtDay(span.to - 1) })
+        }
+        if (crop.from === fallback.window.from && crop.to === fallback.window.to) return null
+        return t('heatHostCoverage', { from: fmtDay(crop.from), to: fmtDay(crop.to - 1) })
+      })()
+      const gridLabel = days.length === 0
+        ? t('chartHeatmap')
+        : t('heatGridLabel', { from: days[0].key, to: days[days.length - 1].key })
+      return h('div', null,
+        h('div', { className: 'uq-heat-head' },
+          h('p', { className: 'uq-section-title' }, t('chartHeatmap')),
+          cells.clamped && h('p', { className: 'uq-note uq-heat-clamped' }, t('heatClampedHint'))),
+        staleHint !== null && h('p', { className: 'uq-note uq-heat-stale' }, staleHint),
+        h(HeatRangeBar, { t, heat }),
+        heatLegend(t, cells.bounds),
+        days.length === 0
+          ? h('p', { className: 'uq-note' }, t('heatEmpty'))
+          : h('div', null,
+            tipHost(tipCtl,
+              h('div', { className: 'uq-heat-wrap' },
+                // 第七轮：容器用 role=group（而不是 role=img）——日格是可点击的 role=button
+                // 控件，role=img 会把整棵子树对辅助技术折叠掉。
+                // 第七轮修复（↔ RA2-F1）：整格用 roving tabindex，页内只有 1 个 Tab 停靠点；
+                // 方向键/Home/End/Enter 统一在容器上处理（事件从聚焦格子冒泡上来）。
+                h('svg', {
+                  width: cells.width, height: cells.height, className: 'uq-heat-svg',
+                  role: 'group', 'aria-label': gridLabel,
+                  ref: gridRef, onKeyDown: onGridKeyDown,
+                },
+                  cells.labels.map((item) => h('text', { key: item.key, x: item.x, y: 12, className: 'uq-axis-text' }, item.text)),
+                  days.map((day) => h('rect', {
+                    key: day.key, x: HEAT_LEFT + day.col * metrics.pitch, y: HEAT_TOP + day.row * metrics.pitch,
+                    width: metrics.cell, height: metrics.cell, rx: metrics.rx,
+                    className: 'uq-heat-cell',
+                    // roving tabindex：只有焦点日进 Tab 序列，其余 -1；data-day 供 effect 定位。
+                    role: 'button', tabIndex: day.key === focusDayKey ? 0 : -1,
+                    'data-day': day.key,
+                    'aria-label': t('heatCellLabel', {
+                      day: day.key, tokens: fmtTokensCompact(day.tokens), requests: fmt(day.requests),
+                    }),
+                    // 0 档 = 当日无消耗：不填色（transparent 仍可命中悬停），仅留细描边让空网格可辨识。
+                    fill: day.level > 0 ? `var(--uq-heat-${day.level})` : 'transparent',
+                    stroke: 'var(--dsw-alias-border-l1)', strokeWidth: 1,
+                    // 鼠标点击仍按原逻辑应用区间，同时把焦点日挪到该格。
+                    onClick: () => { setHeatFocusDay(day.key); pick(day.key) },
+                    onFocus: () => setHeatFocusDay(day.key),
+                    onMouseMove: (event) => tipCtl.show(event, day.key, [
+                      tipTokenRow(t, t('chartMetricTokens'), day.tokens),
+                      { label: t('colRequests'), value: fmt(day.requests) },
+                      { label: t('heatClickHint'), value: '' },
+                    ]),
+                  })))))),
+            h('p', { className: 'uq-note uq-heat-grid-hint' }, t('heatGridHint')))
+    }
+
+    /** 第七轮：走势图已移除，页签只剩 柱状/折线/饼图（热力图常驻页签之下）。 */
+    const CHART_TABS = [
+      { id: 'bar', key: 'chartBar' },
+      { id: 'line', key: 'chartLine' },
+      { id: 'pie', key: 'chartPie' },
+    ]
+    const PIE_DIMS = [
+      { id: 'model', key: 'chartDimModel' },
+      { id: 'provider', key: 'chartDimProvider' },
+    ]
+
+    /** 图表区模块：页签切换三种手写 SVG 图表，数据与聚合表同源（契约 §2.2）；
+     * 第五轮柱状图按当日模型占比堆叠（图例与折线图共用 hidden 状态），
+     * 热力图区块常驻页签之下，范围由 heat（独立的 heat 选择）决定。 */
+    function ChartsPanel({ t, snap, chart, setChart, pieDim, setPieDim, drill, setDrill, hidden, onToggleModel, heat, onPickDay, heatCache }) {
+      const days = useMemo(
+        () => [...(snap.dimensions?.day ?? [])].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+        [snap],
+      )
+      const pieRows = snap.dimensions?.[pieDim] ?? []
+      const seg = (options, current, select) => h('div', { className: 'uq-seg' },
+        options.map((option) => h('button', {
+          key: option.id,
+          className: current === option.id ? 'uq-seg-on' : '',
+          onClick: () => select(option.id),
+        }, t(option.key))))
+      return h('div', null,
+        h('div', { className: 'uq-tabs' },
+          CHART_TABS.map((tab) => h('button', {
+            key: tab.id,
+            className: 'uq-tab' + (chart === tab.id ? ' uq-tab-active' : ''),
+            onClick: () => setChart(tab.id),
+          }, t(tab.key)))),
+        chart === 'pie' && seg(PIE_DIMS, pieDim, (id) => { setPieDim(id); setDrill(null) }),
+        chart === 'bar' && h(BarChartSvg, { t, days, hidden, onToggleModel, label: t('moduleCharts') + ' · ' + t('chartBar') }),
+        chart === 'line' && h(LineChartSvg, { t, days, hidden, onToggleModel, label: t('moduleCharts') + ' · ' + t('chartLine') }),
+        chart === 'pie' && h(PieChartSvg, {
+          t, rows: pieRows, drill, canDrill: drill === null, onDrill: setDrill,
+          label: t('moduleCharts') + ' · ' + t('chartPie'),
+          labelOf: (row) => (pieDim === 'provider' ? providerLabelOf(t, row.label) : row.label),
+        }),
+        h(HeatmapSvg, { t, entries: snap.heatmap ?? [], heatWindow: snap.heatmapWindow, heat, onPickDay, heatCache }))
+    }
+
+    // -----------------------------------------------------------------------
+    // 功能 4 + 5：会话树（父对话自身 + 含子合计，可展开明细）与耗时/轮次/步骤
+    // -----------------------------------------------------------------------
+
+    /** 功能 5 耗时格式化（契约 §5.3）：<1 min 显示秒；<1 h 显示分:秒；否则小时.分（向下取整）。 */
+    const fmtDuration = (t, ms) => {
+      if (!Number.isFinite(ms) || ms < 0) return '—'
+      if (ms < 60000) return t('durSec', { n: Math.floor(ms / 1000) })
+      if (ms < 3600000) return t('durMinSec', { m: Math.floor(ms / 60000), s: pad2(Math.floor((ms % 60000) / 1000)) })
+      return t('durHourMin', { h: Math.floor(ms / 3600000), m: pad2(Math.floor((ms % 3600000) / 60000)) })
+    }
+    const statsOf = (node) => (node !== null && typeof node === 'object' && node.stats !== null && typeof node.stats === 'object') ? node.stats : undefined
+    /** 首末时间列取值（第四轮口径，t6 统一）：优先只认节点 self 桶的区间口径
+     *  （Host t1 的 firstTime/lastTime）。区间内自身无用量 → self 桶缺这两个键 →
+     *  该行显示「—」；子树区间见合计行的 node.total。第五轮起若整棵树都没有区间
+     *  时间（Host 未提供），调用方切到 sessions[].stats 的终身首末事件戳。 */
+    const spanOfNode = (node) => {
+      const self = node !== null && typeof node === 'object' && node.self !== null && typeof node.self === 'object' ? node.self : {}
+      return { first: finiteOr(self.firstTime), last: finiteOr(self.lastTime) }
+    }
+    /** 整棵树是否带区间口径时间（任一节点的 self/total 有 firstTime/lastTime 即视为
+     *  Host 已提供）；false → 时间列降级到 sessions[].stats 的终身首末事件戳。
+     *  sessionId 去重做环保护（契约 §4.2）。 */
+    const treeHasRangeSpan = (nodes) => {
+      const seen = new Set()
+      const walk = (list) => (Array.isArray(list) ? list : []).some((node) => {
+        if (node === null || typeof node !== 'object') return false
+        const key = typeof node.sessionId === 'string' && node.sessionId !== '' ? node.sessionId : undefined
+        if (key !== undefined) {
+          if (seen.has(key)) return false
+          seen.add(key)
+        }
+        const buckets = [node.self, node.total]
+        if (buckets.some((bucket) => bucket !== null && typeof bucket === 'object'
+          && (Number.isFinite(bucket.firstTime) || Number.isFinite(bucket.lastTime)))) return true
+        return walk(node.children)
+      })
+      return walk(nodes)
+    }
+    /** 子树终身时间跨度（降级模式）：自身 + 全部后代 stats 的 firstEventAt 最小值 /
+     *  lastEventAt 最大值；visited 环保护（契约 §4.2）。 */
+    const lifetimeSpanOfTree = (node, statsOfNode) => {
+      const out = { first: undefined, last: undefined }
+      const visited = new Set()
+      const walk = (current) => {
+        if (current === null || typeof current !== 'object') return
+        const key = typeof current.sessionId === 'string' && current.sessionId !== '' ? current.sessionId : undefined
+        if (key !== undefined) {
+          if (visited.has(key)) return
+          visited.add(key)
+        }
+        const stats = statsOfNode(current)
+        if (stats !== undefined) {
+          if (Number.isFinite(stats.firstEventAt) && (out.first === undefined || stats.firstEventAt < out.first)) out.first = stats.firstEventAt
+          if (Number.isFinite(stats.lastEventAt) && (out.last === undefined || stats.lastEventAt > out.last)) out.last = stats.lastEventAt
+        }
+        for (const child of (Array.isArray(current.children) ? current.children : [])) walk(child)
+      }
+      walk(node)
+      return out
+    }
+    /** 会话行耗时文本：字段缺失 → 「—」；无首末事件戳的历史近似值标 ≈（契约 §5.2）。 */
+    const fmtNodeDuration = (t, stats) => {
+      if (stats === undefined || !Number.isFinite(stats.durationMs) || stats.durationMs < 0) return '—'
+      const approx = !(Number.isFinite(stats.firstEventAt) && Number.isFinite(stats.lastEventAt))
+      return (approx ? '≈' : '') + fmtDuration(t, stats.durationMs)
+    }
+    /** 子树统计求和（自身 + 全部后代；visited 环保护，契约 §4.2）。 */
+    const sumTreeStats = (node, acc, visited, statsOfNode) => {
+      if (visited.has(node.sessionId)) return acc
+      visited.add(node.sessionId)
+      const stats = statsOfNode(node)
+      if (stats !== undefined) {
+        if (Number.isFinite(stats.turns)) { acc.turns += stats.turns; acc.hasTurns = true }
+        if (Number.isFinite(stats.steps)) { acc.steps += stats.steps; acc.hasSteps = true }
+        if (Number.isFinite(stats.durationMs) && stats.durationMs >= 0) {
+          acc.durationMs += stats.durationMs
+          acc.hasDuration = true
+          if (!(Number.isFinite(stats.firstEventAt) && Number.isFinite(stats.lastEventAt))) acc.approx = true
+        }
+      }
+      for (const child of (Array.isArray(node.children) ? node.children : [])) sumTreeStats(child, acc, visited, statsOfNode)
+      return acc
+    }
+
+    /** 递归渲染会话树行：父行 = ▸/▾ + 标题 + 自身消耗 + 合计（含 N 子对话）+ 三项统计
+     *  + 两列首末时间（第四轮）；第五轮加会话跳转控件，并在 Host 未提供区间时间时
+     *  把两列时间降级为 sessions[].stats 的终身首末事件戳（表头 † + 表下说明）。 */
+    function treeRowElements({ t, node, depth, parentTotal, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes }) {
+      if (node === null || typeof node !== 'object') return []
+      const key = typeof node.sessionId === 'string' && node.sessionId !== '' ? node.sessionId : String(node.title ?? 'node') + ':' + depth
+      if (visited.has(key)) return []
+      visited.add(key)
+      const children = Array.isArray(node.children) ? node.children : []
+      const open = expanded.has(key)
+      const selfTok = totalOf(node.self ?? {})
+      const totalTok = node.total !== undefined && node.total !== null ? totalOf(node.total) : selfTok
+      const title = typeof node.title === 'string' && node.title !== '' ? node.title : String(key).slice(0, 8)
+      const stats = statsOfNode(node)
+      const span = fallbackTimes
+        ? { first: finiteOr(stats?.firstEventAt), last: finiteOr(stats?.lastEventAt) }
+        : spanOfNode(node)
+      const rows = []
+      rows.push(h('tr', {
+        key,
+        className: 'uq-row',
+        onClick: () => { if (children.length > 0) toggleExpand(key) },
+        'aria-expanded': children.length > 0 ? open : undefined,
+      },
+        // 第六轮：子行不再回挂父对话名（只保留缩进/层级视觉），title 也只留自身标题。
+        h('td', { className: 'uq-row-label', title },
+          h('span', { className: 'uq-expand', style: { paddingLeft: depth * 16 + 'px' } }, children.length > 0 ? (open ? '▾' : '▸') : '·'),
+          h('span', { className: 'uq-row-label-text' }, title),
+          h(OpenSessionButton, { t, targetId: node.sessionId, sessionNav })),
+        h('td', { title: fmtExact(selfTok) },
+          fmtTokensCompact(selfTok),
+          depth > 0 && parentTotal > 0 && h('span', { className: 'uq-dim' }, ' (' + pct(selfTok / parentTotal, 0) + ')')),
+        h('td', { title: fmtExact(totalTok) },
+          h('b', null, fmtTokensCompact(totalTok)),
+          children.length > 0 && h('span', { className: 'uq-dim' }, ' ' + t('treeChildren', { n: children.length }))),
+        h('td', { title: t('durHint') }, fmtNodeDuration(t, stats)),
+        h('td', null, stats !== undefined && Number.isFinite(stats.turns) ? fmt(stats.turns) : '—'),
+        h('td', null, stats !== undefined && Number.isFinite(stats.steps) ? fmt(stats.steps) : '—'),
+        h('td', null, fmtDayMinute(span.first)),
+        h('td', null, fmtDayMinute(span.last))))
+      if (open && children.length > 0) {
+        for (const child of children) {
+          rows.push(...treeRowElements({
+            t, node: child, depth: depth + 1, parentTotal: totalTok,
+            expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes,
+          }))
+        }
+        const acc = sumTreeStats(node, { turns: 0, steps: 0, durationMs: 0, hasTurns: false, hasSteps: false, hasDuration: false, approx: false }, new Set(), statsOfNode)
+        // 子树合计行的时间列：区间口径取节点 total 桶（t1 的子树 min/max），与
+        // 「合计（含子对话）」列同口径；降级模式取子树 stats 终身首末事件戳 min/max。
+        const totalBucket = node.total !== undefined && node.total !== null && typeof node.total === 'object' ? node.total : {}
+        const spanTotal = fallbackTimes
+          ? lifetimeSpanOfTree(node, statsOfNode)
+          : { first: finiteOr(totalBucket.firstTime), last: finiteOr(totalBucket.lastTime) }
+        rows.push(h('tr', { key: key + ':subtotal', className: 'uq-subtotal' },
+          h('td', { className: 'uq-row-label', style: { paddingLeft: (depth + 1) * 16 + 'px' } },
+            t('treeSubtreeTotal'), h('span', { className: 'uq-dim' }, t('parenOpen') + t('treeInclWait') + t('parenClose'))),
+          h('td', null, '—'),
+          h('td', { title: fmtExact(totalTok) }, h('b', null, fmtTokensCompact(totalTok))),
+          h('td', { title: t('durHint') }, acc.hasDuration ? (acc.approx ? '≈' : '') + fmtDuration(t, acc.durationMs) : '—'),
+          h('td', null, acc.hasTurns ? fmt(acc.turns) : '—'),
+          h('td', null, acc.hasSteps ? fmt(acc.steps) : '—'),
+          h('td', null, fmtDayMinute(spanTotal.first)),
+          h('td', null, fmtDayMinute(spanTotal.last))))
+      }
+      return rows
+    }
+
+    /**
+     * 功能 4：会话树模块（第四轮并入聚合维度的「会话树」标签）。顶层仅根会话
+     * （parentSession 为空的节点，服务端建树）；树数据缺失/为空 → 占位文字，
+     * 不退化为平铺表（契约 §4.4）；展开状态为内存 state。第五轮：行内「跳转」
+     * 跳转；整棵树都没有区间时间时降级为终身首末事件戳并加表头 † 与说明行。
+     */
+    function SessionTreePanel({ t, snap, expanded, toggleExpand, sessionNav }) {
+      const roots = snap.sessionTree
+      if (!Array.isArray(roots) || roots.length === 0) return h('p', { className: 'uq-note' }, t('treeEmpty'))
+      const sorted = [...roots].sort((a, b) => totalOf(b.total ?? b.self ?? {}) - totalOf(a.total ?? a.self ?? {}))
+      // 统计 join：节点自带 stats 优先，否则按 sessionId 查快照 sessions[]（契约 §7.2）。
+      // 口径（t6-RB-4 已定稿）：sessions[].stats 全部为终身口径——steps 由全量 lines 派生，
+      // 与 turns/toolCalls 一致，不随时间区间收窄（见 docs/spec/requirements.md §6.2/§7.2）。
+      const statsMap = new Map((snap.sessions ?? []).map((s) => [s.id, s.stats]))
+      const statsOfNode = (node) => statsOf(node) ?? statsMap.get(node.sessionId)
+      // 时间列降级检测（第五轮）：整棵树（任何节点的 self/total）都没有区间时间 →
+      // Host 未提供区间口径，改显 sessions[].stats 的终身首末事件时间。
+      const fallbackTimes = !treeHasRangeSpan(roots)
+      const visited = new Set()
+      const bodyRows = []
+      for (const node of sorted) {
+        bodyRows.push(...treeRowElements({ t, node, depth: 0, parentTotal: 0, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes }))
+      }
+      const timeMark = fallbackTimes && h('span', { className: 'uq-time-mark', title: t('timeFallbackNote') }, t('timeFallbackMark'))
+      return h('div', null,
+        h('div', { className: 'uq-table-wrap' },
+          h('table', { className: 'uq-table uq-table-fixed' },
+            h('colgroup', null, TREE_COLUMN_WIDTHS.map((width, index) => h('col', { key: index, style: { width: width + 'px' } }))),
+            h('thead', null, h('tr', null,
+              h('th', null, t('colName')),
+              h('th', null, t('treeColSelf')),
+              h('th', null, t('treeColTotal')),
+              h('th', { title: t('durHint') }, t('colDuration')),
+              h('th', null, t('colTurns')),
+              h('th', null, t('colSteps')),
+              h('th', null, t('colStartTime'), timeMark),
+              h('th', null, t('colEndTime'), timeMark))),
+            h('tbody', null, bodyRows))),
+        fallbackTimes && h('p', { className: 'uq-note uq-time-fallback' }, t('timeFallbackNote')))
+    }
+
     function toLocalInput(epoch) {
       if (!Number.isFinite(epoch) || epoch <= 0) return ''
       const d = new Date(epoch)
-      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
     }
 
     function SettingsPanel({ t, cfg, quota, saveConfig, onSaved }) {
       const [draft, setDraft] = useState(null)
       const [saving, setSaving] = useState('')
-      useEffect(() => {
-        if (draft !== null || cfg === null || cfg === undefined) return
-        const providers = {}
-        const source = cfg.config?.providers ?? {}
-        const ids = new Set([...Object.keys(source), ...(quota?.cards ?? []).map((card) => card.id)])
-        for (const id of ids) {
-          const windows = {}
-          for (const winId of ['5h', '7d', 'month']) {
-            const manual = source[id]?.windows?.[winId] ?? {}
-            windows[winId] = {
-              limit: manual.limit !== undefined ? String(manual.limit) : '',
-              resetAt: manual.resetAt !== undefined ? toLocalInput(manual.resetAt) : '',
-              kind: manual.kind ?? 'rolling',
-            }
-          }
-          providers[id] = { windows }
+      const [limitError, setLimitError] = useState('')
+      /** 一个供应商的空白窗口草稿（设置区补入新供应商时用）。 */
+      const emptyWindows = () => {
+        const windows = {}
+        for (const winId of ['5h', '7d', 'month']) {
+          windows[winId] = { limit: '', resetAt: '', kind: 'rolling' }
         }
-        const rulesText = (cfg.config?.providerRules ?? []).map((rule) => `${rule.pattern} => ${rule.provider}`).join('\n')
-        setDraft({ providers, rulesText })
+        return windows
+      }
+      useEffect(() => {
+        if (cfg === null || cfg === undefined) return
+        const source = cfg.config?.providers ?? {}
+        const ids = [...new Set([...Object.keys(source), ...(quota?.cards ?? []).map((card) => card.id)])]
+        if (draft === null) {
+          const providers = {}
+          for (const id of ids) {
+            const windows = {}
+            for (const winId of ['5h', '7d', 'month']) {
+              const manual = source[id]?.windows?.[winId] ?? {}
+              windows[winId] = {
+                limit: manual.limit !== undefined ? String(manual.limit) : '',
+                resetAt: manual.resetAt !== undefined ? toLocalInput(manual.resetAt) : '',
+                kind: manual.kind ?? 'rolling',
+              }
+            }
+            providers[id] = { windows }
+          }
+          const rulesText = (cfg.config?.providerRules ?? []).map((rule) => `${rule.pattern} => ${rule.provider}`).join('\n')
+          setDraft({ providers, rulesText })
+          return
+        }
+        // 设置已打开期间 cfg/quota 刷新带来了新供应商：并集补入，保留已编辑未保存的字段。
+        setDraft((prev) => {
+          const missing = ids.filter((id) => !Object.prototype.hasOwnProperty.call(prev.providers, id))
+          if (missing.length === 0) return prev
+          const providers = { ...prev.providers }
+          for (const id of missing) providers[id] = { windows: emptyWindows() }
+          return { ...prev, providers }
+        })
       }, [draft, cfg, quota])
       if (draft === null) return null
       const updateWindow = (providerId, winId, field, value) => {
@@ -563,12 +2560,22 @@ window.__ModuleLoader__.load({
         }))
       }
       const save = async () => {
+        // Validate before submitting: a non-numeric limit would otherwise be
+        // serialized as null and silently dropped by the server (DEF-11).
+        const invalid = []
         const providers = {}
         for (const [providerId, entry] of Object.entries(draft.providers)) {
           const windows = {}
           for (const [winId, win] of Object.entries(entry.windows)) {
             const out = {}
-            if (win.limit.trim() !== '') out.limit = Number(win.limit)
+            if (win.limit.trim() !== '') {
+              const limit = Number(win.limit)
+              if (!Number.isFinite(limit) || limit <= 0) {
+                invalid.push(`${providerId} · ${t(WINDOW_LABEL_KEYS[winId])}`)
+                continue
+              }
+              out.limit = limit
+            }
             if (win.resetAt !== '') {
               const at = new Date(win.resetAt).getTime()
               if (!Number.isNaN(at)) out.resetAt = at
@@ -578,6 +2585,12 @@ window.__ModuleLoader__.load({
           }
           if (Object.keys(windows).length > 0) providers[providerId] = { windows }
         }
+        if (invalid.length > 0) {
+          setLimitError(t('settingsLimitInvalid', { fields: invalid.join(', ') }))
+          setSaving('')
+          return
+        }
+        setLimitError('')
         const providerRules = []
         for (const line of draft.rulesText.split('\n')) {
           const match = line.match(/^\s*(.+?)\s*=>\s*(.+?)\s*$/)
@@ -605,7 +2618,7 @@ window.__ModuleLoader__.load({
               onChange: (event) => updateWindow(providerId, winId, 'limit', event.target.value),
             }),
             h('input', {
-              className: 'uq-input', type: 'datetime-local',
+              className: 'uq-input', type: 'datetime-local', step: 1,
               value: draft.providers[providerId].windows[winId].resetAt,
               onChange: (event) => updateWindow(providerId, winId, 'resetAt', event.target.value),
             }),
@@ -623,10 +2636,11 @@ window.__ModuleLoader__.load({
           value: draft.rulesText,
           onChange: (event) => setDraft((prev) => ({ ...prev, rulesText: event.target.value })),
         }),
-        h('div', { style: { marginTop: '10px', display: 'flex', gap: '10px', alignItems: 'center' } },
+        h('div', { style: { marginTop: '10px', display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
           h('button', { className: 'uq-btn uq-btn-primary', onClick: save }, t('settingsSave')),
           saving === 'ok' && h('span', { className: 'uq-note' }, t('settingsSaved')),
-          saving !== '' && saving !== 'ok' && saving !== '…' && h('span', { className: 'uq-error-text' }, t('settingsSaveFail', { message: saving }))),
+          saving !== '' && saving !== 'ok' && saving !== '…' && h('span', { className: 'uq-error-text' }, t('settingsSaveFail', { message: saving })),
+          limitError !== '' && h('span', { className: 'uq-error-text' }, limitError)),
       )
     }
 
@@ -642,16 +2656,18 @@ window.__ModuleLoader__.load({
     // Page
     // -----------------------------------------------------------------------
 
+    /** 聚合维度标签：第四轮把原独立「会话树」模块并入为第六个标签（tree）。 */
     const DIM_TABS = [
       { id: 'day', key: 'dimDay' },
       { id: 'month', key: 'dimMonth' },
       { id: 'model', key: 'dimModel' },
       { id: 'provider', key: 'dimProvider' },
       { id: 'session', key: 'dimSession' },
+      { id: 'tree', key: 'dimTree' },
     ]
 
     function Page(props) {
-      const { t, loadSnapshot, loadQuota, loadConfig, saveConfig } = props
+      const { t, loadSnapshot, loadQuota, loadConfig, saveConfig, resolveUiWorkspace, openWorkspaceSession } = props
       const [snap, setSnap] = useState(null)
       const [quota, setQuota] = useState(null)
       const [cfg, setCfg] = useState(null)
@@ -660,7 +2676,30 @@ window.__ModuleLoader__.load({
       const [sort, setSort] = useState({ col: 'total', dir: -1 })
       const [expanded, setExpanded] = useState(() => new Set())
       const [settingsOpen, setSettingsOpen] = useState(false)
-      const sid = useMemo(detectSid, [])
+      /** 功能 1：模块折叠状态（localStorage 持久化，3 s 刷新不触碰）。 */
+      const [collapsed, setCollapsed] = useState(readCollapsed)
+      /** 当前会话（第五轮修复 RB5-F1）：由 uiWorkspace 的会话选择快照判定，不依赖
+       *  页面 URL；变量名沿用 sid，保持既有 currentSession（KPI 卡）逻辑不变。 */
+      const resolveWorkspace = typeof resolveUiWorkspace === 'function' ? resolveUiWorkspace : () => undefined
+      const openSession = typeof openWorkspaceSession === 'function' ? openWorkspaceSession : () => false
+      const uiWorkspace = resolveWorkspace()
+      const sid = currentSessionIdOf(uiWorkspace)
+      /** 会话跳转（第五轮修复 RB5-F1）：DSH 客户端导航，服务缺失时控件禁用并提示。 */
+      const sessionNav = {
+        available: typeof uiWorkspace?.openSession === 'function',
+        currentId: sid,
+        open: openSession,
+      }
+      /** Latest refresh cycle, exposed to the countdown expiry callback (DEF-8). */
+      const tickRef = useRef(() => {})
+      const lastExpireRefresh = useRef(0)
+      const lastRangeKey = useRef(null)
+      const lastHeatKey = useRef(null)
+      /** 第七轮修复（↔ F1b）：热力图日级缓存——旧 Host 忽略 hfrom/hto 时按「请求窗口 ∩
+       *  缓存覆盖」渲染；点击某日让 Host 只回 1 天窗口时不再塌缩成单格。Host 升级后
+       *  渲染走快照路径，缓存只作后备（不参与正确性）。 */
+      const heatCacheRef = useRef(null)
+      if (heatCacheRef.current === null) heatCacheRef.current = heatCacheInit()
 
       const refreshConfig = useCallback(() => {
         loadConfig().then(setCfg).catch(() => {})
@@ -668,21 +2707,29 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         let alive = true
-        const tick = async (first) => {
+        const tick = async () => {
           try {
-            const snapshot = await loadSnapshot()
-            if (alive) { setSnap(snapshot); setFailed(false) }
+            const snapshot = await loadSnapshot(rangeRef.current, heatRangeRef.current)
+            if (alive) {
+              // 先并入日级缓存再落地快照：HeatmapSvg 同一次渲染就能看到新覆盖。
+              heatCacheMerge(heatCacheRef.current, snapshot?.heatmap, snapshot?.heatmapWindow)
+              setSnap(snapshot)
+              setFailed(false)
+            }
           } catch {
-            if (alive && first) setFailed(true)
+            // 任何一轮刷新失败都置 failed：snap 为 null 时走错误页，已有数据时
+            // 顶部显示「展示的是上一次成功数据」横幅（refreshFail）。
+            if (alive) setFailed(true)
           }
           try {
             const nextQuota = await loadQuota()
             if (alive) setQuota(nextQuota)
           } catch { /* quota section keeps its last good data */ }
         }
-        void tick(true)
+        tickRef.current = tick
+        void tick()
         refreshConfig()
-        const timer = setInterval(() => { void tick(false) }, REFRESH_MS)
+        const timer = setInterval(() => { void tick() }, REFRESH_MS)
         return () => { alive = false; clearInterval(timer) }
       }, [loadSnapshot, loadQuota, refreshConfig])
 
@@ -695,6 +2742,215 @@ window.__ModuleLoader__.load({
         })
       }, [])
 
+      /** 功能 1：切换折叠并持久化；缺省（键缺失）= 展开，故只存 true 值。 */
+      const toggleModule = useCallback((id) => {
+        setCollapsed((prev) => {
+          const next = { ...prev }
+          if (next[id] === true) delete next[id]
+          else next[id] = true
+          lsWrite(LS_COLLAPSED, next)
+          return next
+        })
+      }, [])
+
+      /** 功能 3：模块顺序（localStorage 持久化）+ HTML5 拖放状态。 */
+      const [order, setOrder] = useState(readOrder)
+      const dragId = useRef(null)
+      const [draggingId, setDraggingId] = useState(null)
+      const [dropAt, setDropAt] = useState(null)
+
+      /** 功能 6：时间维度。preset 持久化；换算结果不持久化，重启按新「今日」重算。
+       *  第四轮自定义区间只到「日」：date 输入 → 起始日 00:00 起、截止日次日 00:00 止。 */
+      const [timePreset, setTimePreset] = useState(readTimePreset)
+      const [customFrom, setCustomFrom] = useState('')
+      const [customTo, setCustomTo] = useState('')
+      /** 当前生效区间（null = 全部）；custom 的 from ≥ to 由前端拦截（不发区间请求）。 */
+      const rangeInfo = useMemo(() => {
+        if (timePreset === 'custom') {
+          const from = dayStartOfInput(customFrom)
+          const toDay = dayStartOfInput(customTo)
+          if (Number.isNaN(from) && Number.isNaN(toDay)) return { range: null, error: false }
+          const to = Number.isNaN(toDay) ? Date.now() : addDays(toDay, 1)
+          if (Number.isNaN(from)) return { range: { to }, error: false }
+          if (from >= to) return { range: null, error: true }
+          return { range: { from, to }, error: false }
+        }
+        return { range: rangeForPreset(timePreset, Date.now()), error: false }
+      }, [timePreset, customFrom, customTo])
+      /** 3 s tick 通过 ref 读取最新区间，避免重启定时器。 */
+      const rangeRef = useRef(null)
+      rangeRef.current = rangeInfo.error ? null : rangeInfo.range
+
+      const selectPreset = useCallback((preset) => {
+        if (preset === 'custom') {
+          setCustomFrom((prev) => (prev === '' ? fmtDay(Date.now()) : prev))
+          setCustomTo((prev) => (prev === '' ? fmtDay(Date.now()) : prev))
+        }
+        setTimePreset(preset)
+        lsWrite(LS_TIME_RANGE, { preset })
+      }, [])
+      /** 第七轮：点热力图日格 → 顶部时间筛选切到该日。自定义区间只到「日」，
+       *  起=止=该日即 [该日 00:00, 次日 00:00) 半开窗口；preset/custom 一变，
+       *  rangeKey effect 立即重拉一轮，聚合维度/最近请求等明细随该日刷新。 */
+      const selectHeatDay = useCallback((dayKey) => {
+        if (typeof dayKey !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return
+        setCustomFrom(dayKey)
+        setCustomTo(dayKey)
+        setTimePreset('custom')
+        lsWrite(LS_TIME_RANGE, { preset: 'custom' })
+      }, [])
+
+      /** 第六轮：热力图独立范围（与顶部时间筛选正交，默认「最近三个月」）。
+       *  选择持久化在 LS_HEAT_RANGE；custom 的起止日期一并存，读取时防御解析。
+       *  跨午夜（打磨轮）：3 s 刷新本就每拍重渲染，把「今天」作为 memo 依赖即可——
+       *  跨过 00:00 后 todayKey 变化 → 相对档位窗口按新的一天重算 → heatKey 变化
+       *  → 立即重拉，不残留昨日窗口。 */
+      const [heatSel, setHeatSel] = useState(readHeatRange)
+      const heatTodayKey = fmtDay(Date.now())
+      const heatInfo = useMemo(
+        () => heatWindowResolved(heatSel.preset, heatSel.from, heatSel.to, Date.now()),
+        [heatSel, heatTodayKey],
+      )
+      /** 3 s tick 通过 ref 读取最新热力图窗口（自定义非法时已是回退的默认窗口）。 */
+      const heatRangeRef = useRef(null)
+      heatRangeRef.current = heatInfo.range
+      const selectHeatPreset = useCallback((preset) => {
+        setHeatSel((prev) => {
+          const next = preset === 'custom' && prev.from === '' && prev.to === ''
+            ? { preset, from: fmtDay(Date.now()), to: fmtDay(Date.now()) }
+            : { preset, from: prev.from, to: prev.to }
+          lsWrite(LS_HEAT_RANGE, next)
+          return next
+        })
+      }, [])
+      const setHeatDate = useCallback((field, value) => {
+        setHeatSel((prev) => {
+          const next = { ...prev, [field]: value }
+          lsWrite(LS_HEAT_RANGE, next)
+          return next
+        })
+      }, [])
+
+      /** 功能 2：图表区 UI 状态（页签/饼图维度/下钻/图例显隐）。 */
+      const [chart, setChart] = useState('bar')
+      const [pieDim, setPieDim] = useState('model')
+      /** 功能 7：明暗主题探测（接入现有主题 token 切换），写入 .uq-page 的
+       * data-uq-theme；MutationObserver 监听 html/body 属性变化即时切换色板。 */
+      const pageRef = useRef(null)
+      const [darkTheme, setDarkTheme] = useState(() => detectDarkTheme())
+      useEffect(() => {
+        const update = () => setDarkTheme(detectDarkTheme(pageRef.current))
+        update()
+        const observer = new MutationObserver(update)
+        observer.observe(document.documentElement, { attributes: true })
+        if (document.body !== null) observer.observe(document.body, { attributes: true })
+        return () => observer.disconnect()
+      }, [])
+      const pageProps = { className: 'uq-page', ref: pageRef, 'data-uq-theme': darkTheme ? 'dark' : 'light' }
+      const [drill, setDrill] = useState(null)
+      const [hiddenModels, setHiddenModels] = useState(() => new Set())
+      const toggleHiddenModel = useCallback((model) => {
+        setHiddenModels((prev) => {
+          const next = new Set(prev)
+          if (next.has(model)) next.delete(model)
+          else next.add(model)
+          return next
+        })
+      }, [])
+
+      /** 功能 4：会话树行展开状态（前端内存 state，不持久化，契约 §4.3）。 */
+      const [treeExpanded, setTreeExpanded] = useState(() => new Set())
+      const toggleTreeExpand = useCallback((key) => {
+        setTreeExpanded((prev) => {
+          const next = new Set(prev)
+          if (next.has(key)) next.delete(key)
+          else next.add(key)
+          return next
+        })
+      }, [])
+
+      // 区间变化后立即刷新一轮（跳过挂载首次，避免与挂载时的立即 tick 重复）。
+      const rangeKey = rangeRef.current ? `${rangeRef.current.from ?? ''}~${rangeRef.current.to ?? ''}` : ''
+      useEffect(() => {
+        if (lastRangeKey.current === null) { lastRangeKey.current = rangeKey; return }
+        if (lastRangeKey.current === rangeKey) return
+        lastRangeKey.current = rangeKey
+        void tickRef.current()
+      }, [rangeKey])
+
+      // 热力图独立范围变化后同样立即刷新一轮（与顶部时间筛选的变化互不牵连）。
+      const heatKey = heatRangeRef.current ? `${heatRangeRef.current.from ?? ''}~${heatRangeRef.current.to ?? ''}` : ''
+      useEffect(() => {
+        if (lastHeatKey.current === null) { lastHeatKey.current = heatKey; return }
+        if (lastHeatKey.current === heatKey) return
+        lastHeatKey.current = heatKey
+        void tickRef.current()
+      }, [heatKey])
+
+      const handleDragStart = useCallback((event, id) => {
+        event.stopPropagation()
+        dragId.current = id
+        event.dataTransfer.setData('text/plain', id)
+        event.dataTransfer.effectAllowed = 'move'
+        setDraggingId(id)
+      }, [])
+      const handleDragEnd = useCallback(() => {
+        dragId.current = null
+        setDraggingId(null)
+        setDropAt(null)
+      }, [])
+      const handleDragOver = useCallback((event, id) => {
+        if (dragId.current === null) return
+        event.preventDefault()
+        event.dataTransfer.dropEffect = 'move'
+        const rect = event.currentTarget.getBoundingClientRect()
+        const before = event.clientY < rect.top + rect.height / 2
+        setDropAt((prev) => (prev !== null && prev.id === id && prev.before === before ? prev : { id, before }))
+      }, [])
+      const handleDrop = useCallback((event) => {
+        event.preventDefault()
+        const fromId = dragId.current
+        dragId.current = null
+        setDraggingId(null)
+        const at = dropAt
+        setDropAt(null)
+        if (fromId === null || at === null) return
+        setOrder((prev) => {
+          if (fromId === at.id) return prev
+          const next = prev.filter((entry) => entry !== fromId)
+          let index = next.indexOf(at.id)
+          if (index === -1) return prev
+          if (!at.before) index += 1
+          next.splice(index, 0, fromId)
+          lsWrite(LS_ORDER, next)
+          return next
+        })
+      }, [dropAt])
+      /** 键盘可达的等价排序：手柄聚焦后 ↑/↓ 移动（契约 §3.2）。 */
+      const moveModuleByKey = useCallback((id, dir) => {
+        setOrder((prev) => {
+          const index = prev.indexOf(id)
+          const target = index + dir
+          if (index === -1 || target < 0 || target >= prev.length) return prev
+          const next = [...prev]
+          const tmp = next[index]
+          next[index] = next[target]
+          next[target] = tmp
+          lsWrite(LS_ORDER, next)
+          return next
+        })
+      }, [])
+
+      // A window reset just fired one or more countdown expiries: run one
+      // refresh (debounced across cards/windows) instead of waiting for the
+      // next 3 s tick, so post-reset numbers replace the stale ones (DEF-8).
+      const refreshOnExpire = useCallback(() => {
+        const at = Date.now()
+        if (at - lastExpireRefresh.current < 10_000) return
+        lastExpireRefresh.current = at
+        void tickRef.current()
+      }, [])
+
       const currentSession = useMemo(() => {
         if (snap === null) return undefined
         const rows = snap.dimensions.session
@@ -702,23 +2958,33 @@ window.__ModuleLoader__.load({
           const row = rows.find((entry) => entry.key === sid)
           if (row !== undefined) return { row, sid, fallback: false }
         }
+        // Fallback: the MOST RECENTLY ACTIVE session (README), ranked by the
+        // snapshot's per-session lastActive — pressure rows first, then every
+        // session row, both by lastActive (DEF-13).
+        const metaOf = new Map((snap.sessions ?? []).map((meta) => [meta.id, meta]))
+        const activeOf = (id) => metaOf.get(id)?.lastActive ?? 0
         let latest
         for (const entry of snap.pressure) {
           const row = rows.find((candidate) => candidate.key === entry.id)
           if (row === undefined) continue
-          if (latest === undefined) { latest = { row, sid: entry.id, fallback: true }; continue }
+          if (latest === undefined || activeOf(entry.id) > activeOf(latest.sid)) latest = { row, sid: entry.id, fallback: true }
         }
         if (latest === undefined) {
-          const sorted = [...rows].sort((a, b) => totalOf(b) - totalOf(a))
-          if (sorted.length > 0) latest = { row: sorted[0], sid: sorted[0].key, fallback: true }
+          for (const row of rows) {
+            if (latest === undefined || activeOf(row.key) > activeOf(latest.sid)) latest = { row, sid: row.key, fallback: true }
+          }
         }
         return latest
       }, [snap, sid])
 
+      /** 时间列降级（第五轮）：按 sessionId 建 sessions[].stats 的 Map；Host 未提供
+       *  区间口径时间时，按对话表与会话树表回退取 firstEventAt/lastEventAt。 */
+      const sessionStats = useMemo(() => new Map((snap?.sessions ?? []).map((meta) => [meta.id, meta.stats])), [snap])
+
       const pressureOf = (id) => snap?.pressure.find((entry) => entry.id === id)
 
       if (snap === null) {
-        return h('div', { className: 'uq-page' }, h('style', null, CSS),
+        return h('div', pageProps, h('style', null, CSS),
           h('div', { className: 'uq-inner' },
             h('p', { className: 'uq-dim' }, failed ? t('errorHttp', { code: '—' }) : t('loading'))))
       }
@@ -726,9 +2992,63 @@ window.__ModuleLoader__.load({
       const todayRate = hitRateOf(snap.kpi.today)
       const totalRate = hitRateOf(snap.kpi.total)
       const rows = snap.dimensions[dim] ?? []
-      const hasOther = rows.some((row) => row.label === '其他') || (snap.dimensions.provider ?? []).some((row) => row.label === '其他')
+      const hasOther = rows.some((row) => row.label === OTHER_PROVIDER_LABEL) || (snap.dimensions.provider ?? []).some((row) => row.label === OTHER_PROVIDER_LABEL)
 
-      return h('div', { className: 'uq-page' },
+      const moduleTitles = {
+        quota: t('quotaTitle'), charts: t('moduleCharts'), dimensions: t('dimTitle'),
+        recent: t('recentTitle'),
+      }
+      /** 功能 6/7 区间联动：选中区间（非「全部」）时前两张卡取 kpi.range 口径
+       * （tokens 合计 / hitRate），标题标注所选区间名；「全部」或非区间态（含区间
+       * 刷新落地前的一瞬）维持今日口径。切换即时生效：rangeKey effect 立即触发
+       * 一轮刷新，不等 3 s tick（契约 §6.2）。 */
+      const activeRange = rangeInfo.error ? null : rangeInfo.range
+      const rangeKpi = activeRange !== null ? snap.kpi.range : null
+      const rangeBucket = rangeKpi ?? snap.kpi.today
+      const rangeRate = rangeKpi !== null && typeof rangeKpi.hitRate === 'number' ? rangeKpi.hitRate : undefined
+      const rangeLabelKey = TIME_PRESETS.find((preset) => preset.id === timePreset)?.key ?? 'timeAll'
+      /** 第六轮：热力图区块的独立范围控件 + 生效窗口（与顶部时间筛选无关）。
+       *  打磨轮：自定义清空/非法时 preset 报「生效档」（默认最近三个月），custom
+       *  仍标记「正在编辑自定义」，保证控件显示与请求参数自洽。 */
+      const heatCtl = {
+        preset: heatInfo.preset,
+        custom: heatSel.preset === 'custom',
+        fallback: heatInfo.fallback,
+        from: heatSel.from,
+        to: heatSel.to,
+        error: heatInfo.error,
+        range: heatInfo.range,
+        select: selectHeatPreset,
+        setFrom: (value) => setHeatDate('from', value),
+        setTo: (value) => setHeatDate('to', value),
+      }
+      /** 四个模块的内容体（契约 §0.1）；渲染顺序由 order 决定，与折叠状态正交。
+       *  会话树已并入 dimensions 的第六个标签（tree），不再是独立模块。 */
+      const moduleBodies = {
+        quota: h(QuotaPanel, { t, quota, onExpire: refreshOnExpire }),
+        charts: h(ChartsPanel, {
+          t, snap, chart, setChart,
+          pieDim, setPieDim, drill, setDrill, hidden: hiddenModels, onToggleModel: toggleHiddenModel,
+          heat: heatCtl, onPickDay: selectHeatDay, heatCache: heatCacheRef.current,
+        }),
+        dimensions: h('div', null,
+          h('div', { className: 'uq-tabs' },
+            DIM_TABS.map((tab) => h('button', {
+              key: tab.id,
+              className: 'uq-tab' + (dim === tab.id ? ' uq-tab-active' : ''),
+              onClick: () => setDim(tab.id),
+            }, t(tab.key)))),
+          dim === 'tree'
+            ? h(SessionTreePanel, { t, snap, expanded: treeExpanded, toggleExpand: toggleTreeExpand, sessionNav })
+            : h('div', null,
+              h('p', { className: 'uq-note' }, t('expandHint'), hasOther ? ' ' + t('otherProviderHint') : ''),
+              rows.length === 0
+                ? h('p', { className: 'uq-note' }, t('empty'))
+                : h(DimTable, { t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand }))),
+        recent: h(RecentTable, { t, recent: snap.recent }),
+      }
+
+      return h('div', pageProps,
         h('style', null, CSS),
         h('div', { className: 'uq-inner' },
           h('div', { className: 'uq-head' },
@@ -740,50 +3060,81 @@ window.__ModuleLoader__.load({
             h('button', { className: 'uq-link-btn', onClick: () => setSettingsOpen((prev) => !prev) },
               settingsOpen ? t('settingsClose') : t('settings'))),
 
+          h('div', { className: 'uq-timebar', role: 'group' },
+            TIME_PRESETS.map((preset) => h('button', {
+              key: preset.id,
+              className: 'uq-tab' + (timePreset === preset.id ? ' uq-tab-active' : ''),
+              onClick: () => selectPreset(preset.id),
+            }, t(preset.key))),
+            activeRange !== null && h('span', { className: 'uq-dim' },
+              // 区间是半开 [from, to)：显示成闭区间日跨度（末日 = to - 1ms 的日历日），
+              // 自定义区间只到「日」后不再显示时分秒。
+              `${activeRange.from !== undefined ? fmtDay(activeRange.from) : '…'} → ${activeRange.to !== undefined ? fmtDay(activeRange.to - 1) : '…'}`),
+            timePreset === 'custom' && h('div', { className: 'uq-time-custom' },
+              h('input', {
+                className: 'uq-input', type: 'date', value: customFrom, 'aria-label': t('timeFrom'),
+                onChange: (event) => setCustomFrom(event.target.value),
+              }),
+              h('span', { className: 'uq-dim' }, '→'),
+              h('input', {
+                className: 'uq-input', type: 'date', value: customTo, 'aria-label': t('timeTo'),
+                onChange: (event) => setCustomTo(event.target.value),
+              }),
+              h('span', { className: 'uq-dim' }, t('timeCustomHint')),
+              rangeInfo.error && h('span', { className: 'uq-time-error' }, t('timeInvalid')))),
+
           h('div', { className: 'uq-cards' },
             h(KpiCard, {
-              label: t('kpiToday'), value: fmt(totalOf(snap.kpi.today)),
-              sub: t('subRequests', { n: fmt(snap.kpi.today.requests) }) + ' · ' + t('subCache', { cache: fmt(snap.kpi.today.cacheRead) }),
+              label: rangeKpi !== null ? t(rangeLabelKey) : t('kpiToday'),
+              value: fmtTokensCompact(rangeKpi !== null && Number.isFinite(rangeKpi.tokens) ? rangeKpi.tokens : totalOf(rangeBucket)),
+              valueTitle: fmtExact(rangeKpi !== null && Number.isFinite(rangeKpi.tokens) ? rangeKpi.tokens : totalOf(rangeBucket)),
+              sub: t('subRequests', { n: fmt(rangeBucket.requests) }) + ' · ' + t('subCache', { cache: fmtTokensCompact(rangeBucket.cacheRead) }),
+              subTitle: t('subRequests', { n: fmtExact(rangeBucket.requests) }) + ' · ' + t('subCache', { cache: fmtExact(rangeBucket.cacheRead) }),
             }),
             h(KpiCard, {
-              label: t('kpiTodayHit'), value: pct(todayRate), valueStyle: { color: rateColor(todayRate) },
-              sub: t('subIn', { in_: fmt(snap.kpi.today.input) }) + ' · ' + t('subOut', { out: fmt(snap.kpi.today.output) }),
+              label: rangeKpi !== null ? t('kpiRangeHit', { range: t(rangeLabelKey) }) : t('kpiTodayHit'),
+              value: pct(rangeKpi !== null ? rangeRate : todayRate),
+              valueStyle: { color: rateColor(rangeKpi !== null ? rangeRate : todayRate) },
+              sub: t('subIn', { in_: fmtTokensCompact(rangeBucket.input) }) + ' · ' + t('subOut', { out: fmtTokensCompact(rangeBucket.output) }),
+              subTitle: t('subIn', { in_: fmtExact(rangeBucket.input) }) + ' · ' + t('subOut', { out: fmtExact(rangeBucket.output) }),
             }),
             h(KpiCard, {
-              label: t('kpiTotal'), value: fmt(totalOf(snap.kpi.total)),
+              label: t('kpiTotal'), value: fmtTokensCompact(totalOf(snap.kpi.total)),
+              valueTitle: fmtExact(totalOf(snap.kpi.total)),
               sub: snap.counts.firstTime !== undefined ? t('subSince', { day: fmtDay(snap.counts.firstTime) }) + ' · ' + t('subRequests', { n: fmt(snap.kpi.total.requests) }) : t('subRequests', { n: fmt(snap.kpi.total.requests) }),
             }),
             h(KpiCard, {
               label: t('kpiTotalHit'), value: pct(totalRate), valueStyle: { color: rateColor(totalRate) },
-              sub: t('subCache', { cache: fmt(snap.kpi.total.cacheRead) }) + ' · ' + t('subIn', { in_: fmt(snap.kpi.total.input) }),
+              sub: t('subCache', { cache: fmtTokensCompact(snap.kpi.total.cacheRead) }) + ' · ' + t('subIn', { in_: fmtTokensCompact(snap.kpi.total.input) }),
+              subTitle: t('subCache', { cache: fmtExact(snap.kpi.total.cacheRead) }) + ' · ' + t('subIn', { in_: fmtExact(snap.kpi.total.input) }),
             }),
             currentSession !== undefined && h(KpiCard, {
-              label: t('kpiSession') + (currentSession.fallback ? `（${t('latestActive')}）` : ''),
-              value: fmt(totalOf(currentSession.row)),
+              label: t('kpiSession') + (currentSession.fallback ? t('parenOpen') + t('latestActive') + t('parenClose') : ''),
+              value: fmtTokensCompact(totalOf(currentSession.row)),
+              valueTitle: fmtExact(totalOf(currentSession.row)),
               sub: h('span', { className: 'uq-ellipsis', style: { display: 'block' }, title: currentSession.row.label }, currentSession.row.label),
             }),
             currentSession !== undefined && pressureOf(currentSession.sid) !== undefined && h(KpiCard, {
               label: t('kpiPressure'),
               value: pct(pressureOf(currentSession.sid).contextWindow > 0 ? pressureOf(currentSession.sid).pressureTokens / pressureOf(currentSession.sid).contextWindow : undefined),
-              sub: t('subPressure', { used: fmt(pressureOf(currentSession.sid).pressureTokens), total: fmt(pressureOf(currentSession.sid).contextWindow) }),
+              sub: t('subPressure', { used: fmtTokensCompact(pressureOf(currentSession.sid).pressureTokens), total: fmtTokensCompact(pressureOf(currentSession.sid).contextWindow) }),
+              subTitle: t('subPressure', { used: fmtExact(pressureOf(currentSession.sid).pressureTokens), total: fmtExact(pressureOf(currentSession.sid).contextWindow) }),
             })),
 
-          h(QuotaPanel, { t, quota }),
-
-          h('section', { className: 'uq-section' },
-            h('h2', { className: 'uq-section-title' }, t('dimTitle')),
-            h('div', { className: 'uq-tabs' },
-              DIM_TABS.map((tab) => h('button', {
-                key: tab.id,
-                className: 'uq-tab' + (dim === tab.id ? ' uq-tab-active' : ''),
-                onClick: () => setDim(tab.id),
-              }, t(tab.key)))),
-            h('p', { className: 'uq-note' }, t('expandHint'), hasOther ? ' ' + t('otherProviderHint') : ''),
-            rows.length === 0
-              ? h('p', { className: 'uq-note' }, t('empty'))
-              : h(DimTable, { t, rows, sort, setSort, expanded, toggleExpand })),
-
-          h(RecentTable, { t, recent: snap.recent }),
+          ...order.map((id) => h('div', {
+            key: id,
+            className: 'uq-module' + (draggingId === id ? ' uq-module-dragging' : ''),
+            style: dropAt !== null && dropAt.id === id
+              ? { boxShadow: (dropAt.before ? '0 -2px 0 0 ' : '0 2px 0 0 ') + 'var(--dsw-alias-brand-primary)' }
+              : undefined,
+            onDragOver: (event) => handleDragOver(event, id),
+            onDrop: handleDrop,
+            onDragLeave: () => setDropAt((prev) => (prev !== null && prev.id === id ? null : prev)),
+          }, h(ModuleShell, {
+            t, id, title: moduleTitles[id],
+            collapsed: collapsed[id] === true, onToggle: toggleModule,
+            onHandleDragStart: handleDragStart, onHandleDragEnd: handleDragEnd, onKeyMove: moveModuleByKey,
+          }, moduleBodies[id]))),
 
           settingsOpen && h(SettingsPanel, { t, cfg, quota, saveConfig, onSaved: refreshConfig }),
 
@@ -792,7 +3143,9 @@ window.__ModuleLoader__.load({
             h('p', null, t('footSemantics')),
             h('p', null, t('footCoverage')),
             h('p', null, t('footLedger', { dir: snap.dataDir, lines: fmt(snap.counts.lines), sessions: fmt(snap.counts.sessions) })),
-            snap.warnings.length > 0 && h('p', null, t('footWarnings') + '：' + snap.warnings[snap.warnings.length - 1]))),
+            snap.warnings.length > 0 && h('div', null,
+              h('p', null, t('footWarnings') + t('colon')),
+              snap.warnings.map((warning, index) => h('p', { key: index, className: 'uq-warn', style: { margin: 0 } }, warning))))),
       )
     }
 
@@ -801,8 +3154,43 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'usage-quota: dictionaries')
         const t = ctx.locale.bind(NS)
-        const loadSnapshot = async () => {
-          const response = await fetch(SNAPSHOT_URL, { cache: 'no-store' })
+        /** DSH 客户端会话导航（第五轮修复 RB5-F1）：由 @deepseek-ai/dsh-client-ui-workspace
+         *  以 cordis 服务名 uiWorkspace 提供；URL 不参与会话路由。惰性解析：服务可能在
+         *  本插件 apply 之后才挂载，渲染/点击时再取，不把插件绑死为硬依赖。 */
+        const resolveUiWorkspace = () => {
+          try {
+            const fromGet = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined
+            return fromGet ?? ctx.uiWorkspace
+          } catch {
+            return undefined
+          }
+        }
+        const openWorkspaceSession = (sessionId) => {
+          const workspace = resolveUiWorkspace()
+          if (workspace === null || workspace === undefined || typeof workspace.openSession !== 'function') return false
+          try {
+            workspace.openSession(sessionId)
+            return true
+          } catch {
+            return false
+          }
+        }
+        /** 快照请求（第六轮）：range → from/to（顶部时间筛选，作用于 KPI/聚合表/
+         *  会话树/最近请求），heatRange → hfrom/hto（热力图独立窗口，Host 只影响
+         *  heatmap/heatmapWindow）。两者都缺省时不带查询串。 */
+        const loadSnapshot = async (range, heatRange) => {
+          const params = new URLSearchParams()
+          if (range !== null && range !== undefined) {
+            if (range.from !== undefined) params.set('from', String(range.from))
+            if (range.to !== undefined) params.set('to', String(range.to))
+          }
+          if (heatRange !== null && heatRange !== undefined) {
+            if (heatRange.from !== undefined) params.set('hfrom', String(heatRange.from))
+            if (heatRange.to !== undefined) params.set('hto', String(heatRange.to))
+          }
+          const qs = params.toString()
+          const url = qs === '' ? SNAPSHOT_URL : SNAPSHOT_URL + '?' + qs
+          const response = await fetch(url, { cache: 'no-store' })
           if (!response.ok) throw new Error('HTTP ' + response.status)
           return response.json()
         }
@@ -830,7 +3218,7 @@ window.__ModuleLoader__.load({
           name: 'main',
           key: PANEL_ID,
           locale: NS,
-          inject: () => ({ t, loadSnapshot, loadQuota, loadConfig, saveConfig }),
+          inject: () => ({ t, loadSnapshot, loadQuota, loadConfig, saveConfig, resolveUiWorkspace, openWorkspaceSession }),
         }, Page))
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist',
