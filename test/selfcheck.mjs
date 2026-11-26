@@ -330,6 +330,130 @@ check('DEF-5: ISO strings still parse and garbage stays undefined',
     JSON.stringify(saved6.providers))
 }
 
+// --- 自定义移除/增加供应商卡片与配额窗口 --------------------------------------
+{
+  const dataDirV = mkdtempSync(join(tmpdir(), 'usage-quota-test-visibility-'))
+  const capturedV = { events: new Map(), routes: new Map(), command: null }
+  const servicesV = {
+    commands: { register: (def) => { capturedV.command = def; return () => {} } },
+    webServer: { register: (route) => { capturedV.routes.set(route.path, route); return () => {} } },
+  }
+  const scopeOfV = () => ({
+    get: (name) => servicesV[name],
+    inject(names, fn) { fn(scopeOfV()) },
+    effect(fn) { return fn() },
+    on(event, handler) { capturedV.events.set(event, [...(capturedV.events.get(event) ?? []), handler]); return () => {} },
+    logger: { warn: () => {} },
+  })
+  await apply(scopeOfV(), { dataDir: dataDirV })
+  const onEventV = capturedV.events.get('session/event')?.[0]
+  const nowV = Date.now()
+  const evV = (seq, provider, input) => ({
+    type: 'assistant/message', seq, time: nowV - 60e3,
+    data: { turn: 1, step: seq, message: { source: { kind: 'model', provider, model: 'm' } }, usage: { inputTokens: input, outputTokens: 0, cacheReadTokens: 0, totalTokens: input } },
+  })
+  const sessionV = { id: 'session-visibility-1', header: { cwd: 'C:\\x', createdAt: nowV } }
+  onEventV(sessionV, evV(1, 'alpha', 1000))
+  onEventV(sessionV, evV(2, 'beta', 2000))
+  const configRouteV = capturedV.routes.get('/usage-quota/api/config')
+  const postV = (body) => {
+    const res = { statusCode: 0, writeHead(status) { this.statusCode = status }, end(text) { this.text = text } }
+    configRouteV.handler({ method: 'POST', on: (event, cb) => { if (event === 'data') cb(Buffer.from(body)); if (event === 'end') cb() } }, res)
+    return res
+  }
+  const quotaOf = async () => (await capturedV.routes.get('/usage-quota/api/quota').resource(new Request('http://x/usage-quota/api/quota'))).json()
+  const base = await quotaOf()
+  check('visibility: baseline cards carry the standard three windows',
+    base.cards.find((card) => card.id === 'alpha')?.windows.length === 3
+    && base.cards.find((card) => card.id === 'beta')?.windows.length === 3,
+    JSON.stringify(base.cards.map((card) => [card.id, card.windows.map((win) => win.id)])))
+  // Hide alpha's 7d window, hide the whole beta card, and register 'gamma'
+  // (no traffic, no official data) as an added card.
+  const resV = postV(JSON.stringify({
+    providers: {
+      alpha: { windows: { '7d': { hidden: true } } },
+      beta: { hidden: true, windows: {} },
+      gamma: { windows: {} },
+    },
+  }))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  check('visibility: hidden flags plus the empty registered provider are accepted',
+    resV.statusCode === 200, String(resV.statusCode) + ' ' + String(resV.text).slice(0, 200))
+  const savedV = JSON.parse(readFileSync(join(dataDirV, 'config.json'), 'utf8'))
+  check('visibility: config keeps windows.7d.hidden, the card hidden flag and the gamma key',
+    savedV.providers.alpha?.windows?.['7d']?.hidden === true
+    && savedV.providers.beta?.hidden === true
+    && savedV.providers.gamma !== undefined,
+    JSON.stringify(savedV.providers))
+  const after = await quotaOf()
+  const cardV = (id) => after.cards.find((card) => card.id === id)
+  check('visibility: a hidden window disappears from its card (2 windows left)',
+    cardV('alpha')?.windows.length === 2 && cardV('alpha').windows.every((win) => win.id !== '7d'),
+    JSON.stringify(cardV('alpha')?.windows.map((win) => win.id)))
+  check('visibility: a hidden provider card disappears entirely',
+    cardV('beta') === undefined, JSON.stringify(after.cards.map((card) => card.id)))
+  check('visibility: a registered provider without traffic gets a local-only card',
+    cardV('gamma') !== undefined && cardV('gamma').windows.length === 3
+    && cardV('gamma').windows.every((win) => win.limitSource === 'unknown'),
+    JSON.stringify(cardV('gamma')))
+  // Un-hiding must restore both the window and the card.
+  postV(JSON.stringify({ providers: { alpha: { windows: {} }, beta: { windows: {} }, gamma: { windows: {} } } }))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const restored = await quotaOf()
+  check('visibility: un-hiding restores the window and the card',
+    restored.cards.find((card) => card.id === 'alpha')?.windows.length === 3
+    && restored.cards.find((card) => card.id === 'beta') !== undefined,
+    JSON.stringify(restored.cards.map((card) => [card.id, card.windows.length])))
+}
+
+// --- 第十轮：最近请求明细的条数档位 + 全量按需路由 ------------------------------
+{
+  const dataDirR = mkdtempSync(join(tmpdir(), 'usage-quota-test-recent-'))
+  const capturedR = { events: new Map(), routes: new Map(), command: null }
+  const servicesR = {
+    commands: { register: (def) => { capturedR.command = def; return () => {} } },
+    webServer: { register: (route) => { capturedR.routes.set(route.path, route); return () => {} } },
+  }
+  const scopeOfR = () => ({
+    get: (name) => servicesR[name],
+    inject(names, fn) { fn(scopeOfR()) },
+    effect(fn) { return fn() },
+    on(event, handler) { capturedR.events.set(event, [...(capturedR.events.get(event) ?? []), handler]); return () => {} },
+    logger: { warn: () => {} },
+  })
+  await apply(scopeOfR(), { dataDir: dataDirR })
+  const onEventR = capturedR.events.get('session/event')?.[0]
+  const nowR = Date.now()
+  // 150 条用量行：足以验证「快照默认上限 100」与「全量路由不限量」。
+  const ROWS = 150
+  for (let i = 1; i <= ROWS; i++) {
+    onEventR({ id: 'session-recent-1', header: { cwd: 'C:\\x', createdAt: nowR } }, {
+      type: 'assistant/message', seq: i, time: nowR - 60e3 + i,
+      data: { turn: 1, step: i, message: { source: { kind: 'model', provider: 'p1', model: 'm1' } }, usage: { inputTokens: i, outputTokens: 0, cacheReadTokens: 0, totalTokens: i } },
+    })
+  }
+  const snapOf = async (query) => (await capturedR.routes.get('/usage-quota/api/snapshot')
+    .resource(new Request('http://x/usage-quota/api/snapshot' + query))).json()
+  const defaultSnap = await snapOf('')
+  check('recent: the periodic snapshot carries at most 100 rows by default',
+    defaultSnap.recent.length === 100 && defaultSnap.recent[0].time > defaultSnap.recent[1].time,
+    'len=' + defaultSnap.recent.length)
+  const smallSnap = await snapOf('?rlimit=10')
+  check('recent: rlimit trims the snapshot list to the newest N rows',
+    smallSnap.recent.length === 10 && smallSnap.recent[0].time === nowR - 60e3 + ROWS,
+    'len=' + smallSnap.recent.length + ' newest=' + smallSnap.recent[0]?.time)
+  const badLimitSnap = await snapOf('?rlimit=abc')
+  check('recent: an invalid rlimit falls back to the default cap',
+    badLimitSnap.recent.length === 100, 'len=' + badLimitSnap.recent.length)
+  const allRoute = capturedR.routes.get('/usage-quota/api/recent')
+  check('recent: the on-demand /recent route is registered', allRoute !== undefined)
+  const allRows = await (await allRoute.resource(new Request('http://x/usage-quota/api/recent'))).json()
+  check('recent: the on-demand route returns the whole range plus its total',
+    allRows.rows.length === ROWS && allRows.total === ROWS
+    && allRows.rows[0].time === nowR - 60e3 + ROWS,
+    'rows=' + allRows.rows.length + ' total=' + allRows.total)
+}
+
 // --- client.js static assertions ----------------------------------------------
 // The browser half cannot be mounted offline; the fixes there are asserted as
 // source invariants plus the zh/en dictionary alignment.
@@ -346,13 +470,50 @@ check('client DEF-11: reset-at input accepts seconds (step=1, seconds in value)'
   clientSrc.includes("type: 'datetime-local', step: 1") && /function toLocalInput[\s\S]*?pad2\(d\.getSeconds\(\)\)/.test(clientSrc))
 check('client DEF-12: fmtDateTime carries the year',
   /const fmtDateTime[\s\S]*?getFullYear\(\)/.test(clientSrc))
-check('client DEF-13: current-session fallback ranks by snapshot lastActive',
-  /const currentSession[\s\S]*?activeOf[\s\S]*?\[snap, sid\]/.test(clientSrc))
-check('client DEF-15 (t10, verified): settings draft union-merges late-arriving providers',
-  clientSrc.includes('emptyWindows') && clientSrc.includes('hasOwnProperty'))
+check('client t11: the recent-rows selector never needs a refetch (snapshot always asks for the largest preset)',
+  clientSrc.includes('const RECENT_SNAPSHOT_ASK = Math.max(...RECENT_LIMITS.filter((value) => typeof value === \'number\'))')
+  && clientSrc.includes('loadSnapshot(rangeRef.current, heatRangeRef.current, RECENT_SNAPSHOT_ASK)')
+  // 曾经的实现按「当前档位」要行数：取消轮询后切大档位不会重新请求，数据看起来没变化。
+  && !clientSrc.includes('recentAskRef'))
+check('client t11: the panel does not poll — refresh is manual via the header button',
+  // 数据轮询定时器已移除；只剩倒计时自己的 1 s 计时器（只刷新它自己的文本节点）。
+  !/setInterval\(\(\) => \{ void tick\(\) \}/.test(clientSrc) && !clientSrc.includes('REFRESH_MS')
+  && clientSrc.includes("t('refresh')") && clientSrc.includes("t('refreshing')")
+  && clientSrc.includes('const refreshNow = useCallback(')
+  && clientSrc.includes('uq-refresh-btn')
+  // 首次挂载仍要拉一次，否则面板空白。
+  && /void tick\(\)\r?\n\s+refreshConfig\(\)/.test(clientSrc))
+check('client t10: KPI labels are time-neutral (no 今日/本周/当月 prefix, no range-name interpolation)',
+  clientSrc.includes("kpiTokens: 'Token 用量'") && clientSrc.includes("kpiHit: '缓存命中率'")
+  && !clientSrc.includes('kpiToday') && !clientSrc.includes('kpiRangeHit')
+  && !clientSrc.includes('kpiPeakDayRange') && !clientSrc.includes('rangeLabelKey'))
+check('client t10: the current-session and context-pressure cards are gone',
+  !clientSrc.includes('kpiSession') && !clientSrc.includes('kpiPressure')
+  && !clientSrc.includes('subPressure') && !clientSrc.includes('pressureOf'))
+check('client t10: KPI row renders the single-day peak card, and TPS stays removed',
+  clientSrc.includes("t('kpiPeakDay')") && clientSrc.includes('peakDayOf(')
+  && !clientSrc.includes('throughputOf') && !clientSrc.includes("t('kpiTps')"))
+check('client DEF-15 (t11): card editor snapshots its draft from config at mount, so a cfg refresh cannot clobber edits',
+  /function providerDraftOf\(manual\)[\s\S]*?manual\?\.windows\?\.\[winId\]/.test(clientSrc)
+  && clientSrc.includes('useState(() => providerDraftOf(manual))'))
 check('client DEF-16 (t10, verified): any refresh failure sets/resets the stale banner flag',
   clientSrc.includes('setFailed(true)') && clientSrc.includes('setFailed(false)')
   && clientSrc.includes("t('refreshFail')"))
+check('client: quota card configures in place and saves only that card',
+  clientSrc.includes("t('adjustCard')") && clientSrc.includes('uq-editor-actions')
+  && /editingId === card\.id && h\(ProviderEditor/.test(clientSrc)
+  && /const saveProvider = useCallback\(async \(id, entry\)[\s\S]*?providers: \{ \.\.\.base\.providers, \[id\]: entry \}/.test(clientSrc))
+check('client: the page-bottom settings area is gone (per-provider config lives in the card)',
+  !clientSrc.includes('function SettingsPanel') && !clientSrc.includes('settingsOpen')
+  && /const moduleBodies[\s\S]*?quota: h\(QuotaPanel/.test(clientSrc)
+  && clientSrc.includes('RulesPopover'))
+check('client: primary button label follows the theme (no hardcoded white that vanishes in dark mode)',
+  !clientSrc.includes('color: #fff')
+  && /\.uq-btn-primary \{[^}]*color: var\(--dsw-alias-label-primary-foreground\)/.test(clientSrc))
+check('client: quota card has a one-click remove plus a restore list for hidden cards',
+  clientSrc.includes("t('removeCard')") && clientSrc.includes('uq-danger-link')
+  && /const hiddenIds = Object\.keys\(cfg\?\.config\?\.providers \?\? \{\}\)[\s\S]*?hidden === true/.test(clientSrc)
+  && /const restoreProviderCard[\s\S]*?windows: manual\.windows \?\? \{\}/.test(clientSrc))
 {
   const dictKeys = (name) => {
     const start = clientSrc.indexOf(`const ${name} = {`)
@@ -388,16 +549,46 @@ check('client DEF-16 (t10, verified): any refresh failure sets/resets the stale 
     && moduleIdsBlock.includes("'dimensions'")
     && !moduleIdsBlock.includes("'sessionTree'"),
     moduleIdsBlock)
-  const legendKeys = ['heatNoUse', 'heatScale', 'heatBands', 'heatLevelLabel', 'heatRange', 'heatRangeTop', 'heatNoData']
-  check('client t6: heatmap legend i18n keys declared once in each dictionary, with the visible band line',
+  check('client: default module order puts the provider-quota module last',
+    /const MODULE_IDS = \['charts', 'dimensions', 'recent', 'quota'\]/.test(clientSrc), moduleIdsBlock)
+  check('client: the KPI row states the K/M/B conversion in a small note',
+    clientSrc.includes("t('scaleHint')") && clientSrc.includes('uq-note uq-scale-hint'))
+  check('client: every module header can hide the whole module, with a restore row',
+    clientSrc.includes("t('hideModule')") && clientSrc.includes('uq-hide-btn')
+    && /const readHiddenModules = \(\)[\s\S]*?MODULE_IDS\.includes\(id\)/.test(clientSrc)
+    && clientSrc.includes('visibleOrder') && clientSrc.includes("t('hiddenModules')"))
+  check('client: recent rows offer 10/15/20/50/100/all, and all is fetched on demand',
+    /const RECENT_LIMITS = \[10, 15, 20, 50, 100, 'all'\]/.test(clientSrc)
+    && clientSrc.includes("t('recentAllNote'") && clientSrc.includes('RECENT_PAGE')
+    && /const loadRecent = async \(range\)/.test(clientSrc)
+    && clientSrc.includes("params.set('rlimit'"))
+  check('client heat-week: tooltip wording follows the view (week title + week click hint, not the day one)',
+    clientSrc.includes("t('heatWeekClickHint')") && clientSrc.includes("t('heatWeekCovered')")
+    && /isWeek \? day\.pickFrom \+ ' ~ ' \+ day\.pickTo : day\.key/.test(clientSrc)
+    && /isWeek \? t\('heatWeekClickHint'\) : t\('heatClickHint'\)/.test(clientSrc)
+    && !clientSrc.includes('heatWeekRange'))
+  check('client: categorical palette follows the reference-image anchors (blue/teal/lavender/peach), same order in both themes',
+    /--uq-cat-0: #4281f5; --uq-cat-1: #f6b879; --uq-cat-2: #9f8ff0;/.test(clientSrc)
+    && clientSrc.includes('#3cc7dd') && clientSrc.includes('#f2cd5f')
+    && /--uq-cat-0: #7ca8f8; --uq-cat-1: #fad6b2; --uq-cat-2: #cdc5f7;/.test(clientSrc)
+    && clientSrc.includes('#70d6e6') && clientSrc.includes('#f7df97'))
+  const legendKeys = ['heatNoUse', 'heatScale', 'heatLevelLabel', 'heatRange', 'heatRangeTop', 'heatNoData']
+  check('client t11: heatmap legend i18n keys declared once in each dictionary, and the visible band line is gone',
     legendKeys.every((key) => (clientSrc.match(new RegExp(`^\\s{6}${key}:`, 'gm')) ?? []).length === 2)
-    && clientSrc.includes("className: 'uq-note uq-heat-bands'"))
+    // 档位区间只在色块 title/aria 里，不再有可见的「档位：…」文字行
+    && !clientSrc.includes('uq-heat-bands') && !clientSrc.includes('heatBands')
+    && !clientSrc.includes("heatBands: "))
 }
 check('index: /usage dead empty-scope branch removed', !indexSrc.includes("scope === ''"))
 check('index: backfill lower bound tracks on-disk coverage only (DEF-1)',
   indexSrc.includes('ledgerLastSeq'))
 check('DEF-7: first quota open returns local shell without awaiting upstream',
   indexSrc.includes('void revalidateQuota()') && !indexSrc.includes('await revalidateQuota()'))
+check('visibility: buildWindow drops a hidden window before consulting the official entry',
+  /const buildWindow[\s\S]*?manual\?\.hidden === true\) return undefined[\s\S]*?officialEntry\?\.status/.test(indexSrc))
+check('visibility: buildQuota filters hidden cards and hidden windows',
+  /const cards = \[\.\.\.ids\][\s\S]*?\.filter\(\(id\) => pluginConfig\.providers\?\.\[id\]\?\.hidden !== true\)/.test(indexSrc)
+  && /\.filter\(\(window\) => window !== undefined\)/.test(indexSrc))
 
 // --- t3 (contract §4/§5/§6/§7): lineage, session stats, session tree, range --
 {
@@ -921,41 +1112,68 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     narrowH.heatmap[0]?.d === dayKeyOf(narrowFromH)
     && narrowH.heatmap[narrowH.heatmap.length - 1]?.d === dayKeyOf(narrowToH - 1),
     JSON.stringify({ window: narrowH.heatmapWindow, heatmap: narrowH.heatmap }))
-  // A custom window below the 371-day cap is used verbatim, and its series is
+  // A custom window below the 366-day cap is used verbatim, and its series is
   // exactly the lines inside it.
   const customFromH = Date.now() - 200 * 86400e3
   const customToH = Date.now()
   const customH = await getSnapH(`from=${customFromH}&to=${customToH}`)
   const customKeysH = [...new Set([lateTimeH, earlyTimeH, localH(yH, mH - 1, prevDayH, 12, 0), localH(yH, mH, 1, 12, 0)]
     .filter((time) => time >= customFromH && time < customToH).map(dayKeyOf))].sort()
-  check('charts: a custom window under the 371-day cap is honoured verbatim (clamped=false, exact bounds)',
+  check('charts: a custom window under the 366-day cap is honoured verbatim (clamped=false, exact bounds)',
     customH.heatmapWindow?.from === customFromH && customH.heatmapWindow?.to === customToH
     && customH.heatmapWindow?.clamped === false
     && JSON.stringify(customH.heatmap.map((day) => day.d)) === JSON.stringify(customKeysH),
     JSON.stringify({ window: customH.heatmapWindow, heatmap: customH.heatmap }))
-  // An over-long window (epoch -> now) is cut to the most recent 371 days and
+  // An over-long window (epoch -> now) is cut to the most recent 366 days and
   // flagged so the client knows it is not showing the whole requested span.
   const clampToH = Date.now()
-  const clampFromH = clampToH - 371 * 86400e3
+  const clampFromH = clampToH - 366 * 86400e3
   const clampedH = await getSnapH(`from=1&to=${clampToH}`)
   const clampSpanH = clampedH.heatmapWindow.to - clampedH.heatmapWindow.from
   const clampKeysH = [...new Set([lateTimeH, earlyTimeH, localH(yH, mH - 1, prevDayH, 12, 0), localH(yH, mH, 1, 12, 0)]
     .filter((time) => time >= clampFromH && time < clampToH).map(dayKeyOf))].sort()
-  check('charts: an over-long custom window is cut to the latest 371 days and flagged clamped=true',
+  check('charts: an over-long custom window is cut to the latest 366 days and flagged clamped=true',
     clampedH.heatmapWindow?.clamped === true && clampedH.heatmapWindow?.to === clampToH
-    && clampSpanH === 371 * 86400e3
+    && clampSpanH === 366 * 86400e3
     && JSON.stringify(clampedH.heatmap.map((day) => day.d)) === JSON.stringify(clampKeysH),
     JSON.stringify({ window: clampedH.heatmapWindow, spanDays: clampSpanH / 86400e3, heatmap: clampedH.heatmap }))
   check('charts: the clamped window still never resurfaces the 13-months-old line',
     clampedH.heatmap.every((day) => day.d !== dayKeyOf(staleH)),
     JSON.stringify({ heatmap: clampedH.heatmap, stale: dayKeyOf(staleH) }))
+  // 第十轮：跨度上限跟着「是否自然年」走 —— 自然年整年不截断（平年 365 / 闰年 366），
+  // 其它区间最多 366 天。
+  {
+    const yearOf = (year) => ({ from: new Date(year, 0, 1).getTime(), to: new Date(year + 1, 0, 1).getTime() })
+    const leapH = await getSnapH(`from=${yearOf(2024).from}&to=${yearOf(2024).to}`)
+    const plainH = await getSnapH(`from=${yearOf(2025).from}&to=${yearOf(2025).to}`)
+    const leapSpan = leapH.heatmapWindow.to - leapH.heatmapWindow.from
+    const plainSpan = plainH.heatmapWindow.to - plainH.heatmapWindow.from
+    check('charts: a natural LEAP year (366 days) is shown whole and never flagged clamped',
+      leapH.heatmapWindow?.clamped === false
+      && leapH.heatmapWindow?.from === yearOf(2024).from && leapH.heatmapWindow?.to === yearOf(2024).to
+      && leapSpan === 366 * 86400e3,
+      JSON.stringify({ window: leapH.heatmapWindow, days: leapSpan / 86400e3 }))
+    check('charts: a natural NON-leap year (365 days) is shown whole and never flagged clamped',
+      plainH.heatmapWindow?.clamped === false
+      && plainH.heatmapWindow?.from === yearOf(2025).from && plainH.heatmapWindow?.to === yearOf(2025).to
+      && plainSpan === 365 * 86400e3,
+      JSON.stringify({ window: plainH.heatmapWindow, days: plainSpan / 86400e3 }))
+    // 起点不是 1 月 1 日的 367 天区间：不是自然年 → 仍截到 366 天。
+    const oddFrom = new Date(2024, 0, 2).getTime()
+    const oddTo = new Date(2025, 0, 3).getTime()
+    const oddH = await getSnapH(`from=${oddFrom}&to=${oddTo}`)
+    check('charts: a 366-day-long non-year range is still clamped to 366 days',
+      oddH.heatmapWindow?.clamped === true
+      && oddH.heatmapWindow.to - oddH.heatmapWindow.from === 366 * 86400e3,
+      JSON.stringify({ window: oddH.heatmapWindow, days: (oddH.heatmapWindow.to - oddH.heatmapWindow.from) / 86400e3 }))
+  }
   // `to` without `from` keeps a trailing 12-month start (the documented
   // fallback) and stays under the cap.
   const toOnlyH = await getSnapH(`to=${tomorrowH}`)
   check('charts: a to-only request falls back to a trailing 12-month start (clamped=false)',
     toOnlyH.heatmapWindow?.to === tomorrowH && toOnlyH.heatmapWindow?.clamped === false
     && toOnlyH.heatmapWindow?.from < toOnlyH.heatmapWindow?.to
-    && toOnlyH.heatmapWindow.to - toOnlyH.heatmapWindow.from <= 371 * 86400e3
+    && toOnlyH.heatmapWindow.to - toOnlyH.heatmapWindow.from <= 366 * 86400e3
     && toOnlyH.heatmapWindow.from > startOfDayH(staleH)
     && JSON.stringify(toOnlyH.heatmap) === JSON.stringify(heatmapH),
     JSON.stringify({ window: toOnlyH.heatmapWindow, heatmap: toOnlyH.heatmap }))
@@ -1035,13 +1253,13 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     && invertedHeatH.kpi.range === null
     && JSON.stringify(invertedHeatH.dimensions) === JSON.stringify(snapH.dimensions),
     JSON.stringify({ window: invertedHeatH.heatmapWindow, heatmap: invertedHeatH.heatmap }))
-  // The 371-day cap and its clamped flag apply to the independent window too.
+  // The 366-day cap and its clamped flag apply to the independent window too.
   const longHeatToH = tomorrowH
-  const longHeatFromH = longHeatToH - 371 * 86400e3
+  const longHeatFromH = longHeatToH - 366 * 86400e3
   const longHeatH = await getSnapH(`hfrom=1&hto=${longHeatToH}`)
-  check('charts: an over-long hfrom/hto window is cut to the latest 371 days and flagged clamped',
+  check('charts: an over-long hfrom/hto window is cut to the latest 366 days and flagged clamped',
     longHeatH.heatmapWindow?.clamped === true && longHeatH.heatmapWindow?.to === longHeatToH
-    && longHeatH.heatmapWindow.to - longHeatH.heatmapWindow.from === 371 * 86400e3
+    && longHeatH.heatmapWindow.to - longHeatH.heatmapWindow.from === 366 * 86400e3
     && JSON.stringify(longHeatH.heatmap.map((day) => day.d)) === JSON.stringify(keysInH(longHeatFromH, longHeatToH))
     && longHeatH.heatmap.every((day) => day.d !== dayKeyOf(staleH))
     && longHeatH.kpi.range === null,
@@ -1057,7 +1275,7 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
   const htoOnlyH = await getSnapH(`hto=${heatOnlyToH}`)
   check('charts: hto without hfrom keeps a trailing 12-month start (clamped=false) and the full in-window series',
     htoOnlyH.heatmapWindow?.to === heatOnlyToH && htoOnlyH.heatmapWindow?.clamped === false
-    && htoOnlyH.heatmapWindow.to - htoOnlyH.heatmapWindow.from <= 371 * 86400e3
+    && htoOnlyH.heatmapWindow.to - htoOnlyH.heatmapWindow.from <= 366 * 86400e3
     && htoOnlyH.heatmapWindow.from > startOfDayH(staleH)
     && JSON.stringify(htoOnlyH.heatmap) === JSON.stringify(heatmapH),
     JSON.stringify({ window: htoOnlyH.heatmapWindow, heatmap: htoOnlyH.heatmap }))
@@ -1592,8 +1810,8 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     let placed = []
     let placementError = ''
     try {
-      const place = new Function('finiteOr', 'TIP_EDGE', 'TIP_WIDTH',
-        placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260)
+      const place = new Function('finiteOr', 'TIP_EDGE', 'TIP_WIDTH', 'TIP_MIN_CLAMP_HEIGHT',
+        placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260, 72)
       placed = cases.map((entry) => place(entry.pointer, entry.box, entry.size))
     } catch (error) {
       placementError = String(error?.message ?? error)
@@ -1625,8 +1843,8 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     let tall = {}
     let tallError = ''
     try {
-      const place = new Function('finiteOr', 'TIP_EDGE', 'TIP_WIDTH',
-        placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260)
+      const place = new Function('finiteOr', 'TIP_EDGE', 'TIP_WIDTH', 'TIP_MIN_CLAMP_HEIGHT',
+        placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260, 72)
       const sizeOf = new Function('finiteOr', 'TIP_WIDTH', 'TIP_TITLE_HEIGHT', 'TIP_ROW_HEIGHT',
         sizeSrc + '\nreturn tipSizeOf')(r5FiniteOr, 260, 34, 17)
       const box = { width: 520, height: 220 }
@@ -1651,6 +1869,39 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
       && /\.uq-tip \{[^}]*box-sizing: border-box/.test(clientSrc)
       && clientSrc.includes('maxHeight: tip.maxHeight'),
       tallError !== '' ? tallError : JSON.stringify(tall))
+  }
+
+  // ⑩ 周视图热力图：容器只有一行格子（约 48px 高），浮层必须溢出而不是被截断
+  {
+    const placementSrc = r5ArrowDecl('const tipPlacementOf = (pointer, box, size) => {')
+    const sizeSrc = r5ArrowDecl('const tipSizeOf = (rowCount) => {')
+    let short = {}
+    let shortError = ''
+    try {
+      const place = new Function('finiteOr', 'TIP_EDGE', 'TIP_WIDTH', 'TIP_MIN_CLAMP_HEIGHT',
+        placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260, 72)
+      const sizeOf = new Function('finiteOr', 'TIP_WIDTH', 'TIP_TITLE_HEIGHT', 'TIP_ROW_HEIGHT',
+        sizeSrc + '\nreturn tipSizeOf')(r5FiniteOr, 260, 34, 17)
+      // 单行周视图宿主：宽 830、高 48（HEAT_TOP 20 + pitch 24 + 4）
+      const box = { width: 830, height: 48 }
+      short = {
+        at: place({ x: 400, y: 24 }, box, sizeOf(4)),
+        size: sizeOf(4),
+        edge: place({ x: 820, y: 24 }, box, sizeOf(4)),
+      }
+    } catch (error) {
+      shortError = String(error?.message ?? error)
+    }
+    check('client heat-week: a single-row host lets the tooltip overflow instead of truncating it',
+      shortError === ''
+      // 4 行估高 102 > 48，旧规则会夹成 32px 把内容截成两行；现在不设 maxHeight。
+      && short.size.height === 34 + 17 * 4
+      && short.at.maxHeight === undefined
+      && short.at.top === 24 + 14
+      // 横向仍然夹进容器（靠右悬停不越界）。
+      && short.edge.left + 260 <= 830 - 8 + 1e-6
+      && clientSrc.includes('TIP_MIN_CLAMP_HEIGHT'),
+      shortError !== '' ? shortError : JSON.stringify(short))
   }
 
   // ④ 单一色相：4 档同色相（HSL 212°）、明主题由浅到深/暗主题由暗到亮各自单调
@@ -1679,30 +1930,31 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
         + 0.7152 * channel(parseInt(hex.slice(3, 5), 16))
         + 0.0722 * channel(parseInt(hex.slice(5, 7), 16))
     }
-    // 源码里两处色阶声明：前 4 条属亮主题 .uq-page，后 4 条属暗主题规则。
-    const declared = [...clientSrc.matchAll(/--uq-heat-([1-4]): (#[0-9a-f]{6})/g)]
+    // 源码里两处色阶声明：前 10 条属亮主题 .uq-page，后 10 条属暗主题规则。
+    const declared = [...clientSrc.matchAll(/--uq-heat-(\d{1,2}): (#[0-9a-f]{6})/g)]
       .map((match) => ({ level: Number(match[1]), hex: match[2], at: match.index }))
     const selectorOf = (entry) => {
       const brace = clientSrc.lastIndexOf('{', entry.at)
       return clientSrc.slice(Math.max(0, brace - 70), brace + 1)
     }
     const rampOf = (entries) => [...entries].sort((left, right) => left.level - right.level).map((entry) => entry.hex)
-    const lightHexes = rampOf(declared.slice(0, 4))
-    const darkHexes = rampOf(declared.slice(4, 8))
-    const selectorsOk = declared.length === 8
-      && declared.slice(0, 4).every((entry) => selectorOf(entry).includes('.uq-page {'))
-      && declared.slice(4, 8).every((entry) => selectorOf(entry).includes("[data-uq-theme='dark']"))
+    const lightHexes = rampOf(declared.slice(0, 10))
+    const darkHexes = rampOf(declared.slice(10, 20))
+    const selectorsOk = declared.length === 20
+      && declared.slice(0, 10).every((entry) => selectorOf(entry).includes('.uq-page {'))
+      && declared.slice(10, 20).every((entry) => selectorOf(entry).includes("[data-uq-theme='dark']"))
     const hues = [...lightHexes, ...darkHexes].map(hueOf)
     const hueSpread = Math.max(...hues) - Math.min(...hues)
     const lightLum = lightHexes.map(lumOf)
     const darkLum = darkHexes.map(lumOf)
     const lightMono = lightLum.every((value, index) => index === 0 || value < lightLum[index - 1])
     const darkMono = darkLum.every((value, index) => index === 0 || value > darkLum[index - 1])
-    check('client r6: heatmap scale is one hue in four light→dark steps (light desc, dark asc luminance)',
-      declared.length === 8 && selectorsOk
-      && lightHexes.length === 4 && darkHexes.length === 4 && hueSpread <= 2 && lightMono && darkMono
+    check('client r11: heatmap scale is one hue in TEN light→dark steps (light desc, dark asc luminance)',
+      declared.length === 20 && selectorsOk
+      && lightHexes.length === 10 && darkHexes.length === 10 && hueSpread <= 2 && lightMono && darkMono
       && clientSrc.includes("fill: day.level > 0 ? `var(--uq-heat-${day.level})` : 'transparent'")
-      && clientSrc.includes('background: `var(--uq-heat-${level})`'),
+      && clientSrc.includes('background: `var(--uq-heat-${level})`')
+      && clientSrc.includes('const HEAT_LEVELS = 10'),
       JSON.stringify({
         lightHexes, darkHexes, selectorsOk,
         hueSpread: Number(hueSpread.toFixed(2)),
@@ -1710,23 +1962,115 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
         darkLum: darkLum.map((value) => Number(value.toFixed(3))),
       }))
 
-    // ④ 打磨轮：亮主题 1 档对白底 ≥1.45:1（略加深），仍明显浅于 2 档、同色相；
-    //    暗主题保持原值并继续单调。
+    // ④ 打磨轮：亮主题 1 档对白底 ≥1.45:1，且相邻档仍看得出层次。
+    //    第十一轮改成 10 档后，相邻档对比自然更小（4 档时 1.32 → 10 档约 1.13），
+    //    阈值改为「每级 ≥1.10」——再小就分不出档了。
     const whiteContrast = (lum) => 1.05 / (lum + 0.05)
     const stepContrast = (lighter, darker) => (lighter + 0.05) / (darker + 0.05)
-    check('client r6+: light level-1 reaches ≥1.45:1 on white while staying clearly lighter than level 2',
-      lightHexes.length === 4 && darkHexes.length === 4
+    const lightSteps = lightLum.slice(1).map((value, index) => stepContrast(lightLum[index], value))
+    const darkSteps = darkLum.slice(1).map((value, index) => stepContrast(value, darkLum[index]))
+    check('client r11: 10-step ramps keep ≥1.45:1 on white and ≥1.10 per adjacent step',
+      lightHexes.length === 10 && darkHexes.length === 10
+      && lightHexes.length === 10 && darkHexes.length === 10
       && whiteContrast(lightLum[0]) >= 1.45
-      && stepContrast(lightLum[0], lightLum[1]) >= 1.25
-      && lightLum[0] > lightLum[1] && lightLum[1] > lightLum[2] && lightLum[2] > lightLum[3]
+      && Math.min(...lightSteps) >= 1.1
+      && lightLum.every((value, index) => index === 0 || value < lightLum[index - 1])
       && darkLum.every((value, index) => index === 0 || value > darkLum[index - 1])
+      && Math.min(...darkSteps) >= 1.1
       && hueSpread <= 2,
       JSON.stringify({
         lightHexes,
         level1OnWhite: Number(whiteContrast(lightLum[0]).toFixed(3)),
-        step1to2: Number(stepContrast(lightLum[0], lightLum[1]).toFixed(3)),
+        lightMinStep: Number(Math.min(...lightSteps).toFixed(3)),
+        darkMinStep: Number(Math.min(...darkSteps).toFixed(3)),
         darkHexes,
       }))
+  }
+
+  // ⑪ 第十轮：区间单日峰值（TPS 已按用户要求移除，只保留峰值卡的纯函数）
+  {
+    const peakSrc = r5ArrowDecl('const peakDayOf = (days) => {')
+    const totalSrc = r5ArrowDecl('const totalOf = (bucket) =>')
+    let helpers
+    let helperError = ''
+    try {
+      helpers = new Function('finiteOr',
+        totalSrc + '\n' + peakSrc + '\nreturn { peakDayOf }')(r5FiniteOr)
+    } catch (error) {
+      helperError = String(error?.message ?? error)
+    }
+    check('client t10: peak day returns the highest-token day with its date, and undefined when empty',
+      helperError === ''
+      && helpers?.peakDayOf([
+        { key: '2026-11-01', tokens: 100 },
+        { key: '2026-11-02', tokens: 900 },
+        { key: '2026-11-03', tokens: 300 },
+      ])?.day === '2026-11-02'
+      && helpers?.peakDayOf([{ key: '2026-11-01', tokens: 100 }, { key: '2026-11-02', tokens: 900 }])?.tokens === 900
+      // 缺 tokens 字段时退六项合计，不把有数据的日算成 0
+      && helpers?.peakDayOf([{ key: '2026-11-04', input: 400, output: 100, cacheRead: 0, cacheWrite: 0, reasoning: 0 }])?.tokens === 500
+      && helpers?.peakDayOf([]) === undefined,
+      helperError !== '' ? helperError : JSON.stringify(helpers?.peakDayOf([])))
+  }
+
+  // ⑩ 周维度热力图：把逐日日格聚合为「周一打头」的周格（第十轮）
+  {
+    const decl = (marker) => r5ArrowDecl(marker)
+    const pieces = [
+      decl('const pad2 = (n) =>'),
+      decl('const fmtDay = (epoch) =>'),
+      decl('const addDays = (epoch, n) =>'),
+      decl('const heatMonthName = (date) =>'),
+      decl('const heatTextWidth = (text) =>'),
+      decl('const heatThresholdsOf = (values) =>'),
+      decl('const heatWeekSizeTierOf = (weekCount) =>'),
+      decl('const heatWeekStartOf = (dayKey) =>'),
+      decl('const heatWeekCellsOf = (dailyCells) =>'),
+    ]
+    const consts = 'const HEAT_TOP = 20\nconst HEAT_LEFT = 8\nconst HEAT_LABEL_GAP = 4\nconst HEAT_LEVELS = 10\n'
+    // 15 天（2026-11-16 周一 → 11-30 周一），跨 3 个自然周
+    const makeDay = (day, tokens) => ({ key: day, tokens, requests: tokens > 0 ? 1 : 0 })
+    const dayList = []
+    for (let i = 0; i < 15; i += 1) {
+      const date = new Date(2026, 10, 16 + i)
+      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      dayList.push(makeDay(key, i < 7 ? 100 : i < 14 ? 200 : 0))
+    }
+    // 首尾都按半周裁剪的窗口：11-18（周三）→ 11-30（周一）
+    const daily = { days: dayList.slice(2, 15), clamped: false }
+    let weekCells
+    let weekError = ''
+    try {
+      const build = new Function('finiteOr',
+        consts + pieces.join('\n') + '\nreturn { heatWeekCellsOf, heatWeekStartOf }')(r5FiniteOr)
+      weekCells = build.heatWeekCellsOf(daily)
+      weekCells.weekStartOf = build.heatWeekStartOf
+    } catch (error) {
+      weekError = String(error?.message ?? error)
+    }
+    const weeks = weekCells?.days ?? []
+    check('client heat-week: daily cells aggregate into Monday-based weeks (single row, no zero padding)',
+      weekError === ''
+      && weeks.length === 3
+      && weeks.every((week) => week.row === 0 && week.col === weeks.indexOf(week))
+      && weeks[0].key === '2026-11-16' && weeks[1].key === '2026-11-23' && weeks[2].key === '2026-11-30',
+      weekError !== '' ? weekError : JSON.stringify(weeks.map((w) => [w.key, w.tokens])))
+    check('client heat-week: weekly tokens/requests sum their days, and partial edge weeks keep the covered span',
+      weeks[0]?.tokens === 500 && weeks[0]?.requests === 5 && weeks[0]?.fromDay === '2026-11-18' && weeks[0]?.toDay === '2026-11-22'
+      && weeks[1]?.tokens === 1400 && weeks[1]?.activeDays === 7
+      && weeks[2]?.tokens === 0 && weeks[2]?.fromDay === '2026-11-30' && weeks[2]?.toDay === '2026-11-30',
+      JSON.stringify(weeks.map((w) => ({ k: w.key, t: w.tokens, r: w.requests, f: w.fromDay, to: w.toDay }))))
+    check('client heat-week: pick bounds are the FULL week (Mon..Sun) so clicking applies the whole week',
+      weeks[0]?.pickFrom === '2026-11-16' && weeks[0]?.pickTo === '2026-11-22'
+      && weeks[2]?.pickFrom === '2026-11-30' && weeks[2]?.pickTo === '2026-12-06',
+      JSON.stringify(weeks.map((w) => [w.pickFrom, w.pickTo])))
+    check('client heat-week: levels reuse the same decile tiers over weekly totals (zero week stays 0)',
+      weeks[1]?.level === 10 && weeks[2]?.level === 0 && weekCells?.bounds !== null,
+      JSON.stringify({ levels: weeks.map((w) => w.level), bounds: weekCells?.bounds }))
+    check('client heat-week: the grid is one row tall and carries month labels',
+      weekCells?.height === 20 + weekCells?.metrics.pitch + 4
+      && weekCells?.metrics.cell >= 14 && weekCells?.labels.length >= 1,
+      JSON.stringify({ h: weekCells?.height, m: weekCells?.metrics, labels: weekCells?.labels?.length }))
   }
 
   // ③ 热力图独立范围：预设换算（半开窗口）+ 自定义非法拦截 + 防御解析
@@ -2145,17 +2489,18 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     const r6ChildLabel = r6TreeRows.length > 1 ? r5Cells(r6TreeRows[1])[0] : undefined
     const r6ChildText = r6ChildLabel === undefined ? '' : r5Text(r6ChildLabel)
     check('client r6: tree child rows show no parent suffix while the legend stays bound to the hue ramp',
-      r6Swatches.length === 5
+      r6Swatches.length === 11
       && String(r6Swatches[0].props.className).includes('uq-heat-swatch-empty')
       && JSON.stringify(r6SwatchColors.slice(1))
-        === JSON.stringify(['var(--uq-heat-1)', 'var(--uq-heat-2)', 'var(--uq-heat-3)', 'var(--uq-heat-4)'])
-      && r6LegendItems.length === 5
+        === JSON.stringify(['var(--uq-heat-1)', 'var(--uq-heat-2)', 'var(--uq-heat-3)', 'var(--uq-heat-4)',
+          'var(--uq-heat-5)', 'var(--uq-heat-6)', 'var(--uq-heat-7)', 'var(--uq-heat-8)',
+          'var(--uq-heat-9)', 'var(--uq-heat-10)'])
+      && r6LegendItems.length === 11
       && r6LegendItems.every((node) => typeof node.props['aria-label'] === 'string' && node.props['aria-label'] !== '')
-      && r6Bands !== undefined && r5Text(r6Bands).length > 0
       && r6TreeRows.length === 2
       && r6ChildText.includes('另一个会话') && !r6ChildText.includes('←') && !r6ChildText.includes('当前会话')
       && r6ChildLabel.props.title === '另一个会话',
-      JSON.stringify({ swatches: r6SwatchColors, legendItems: r6LegendItems.length, bands: r6Bands === undefined ? '' : r5Text(r6Bands), child: r6ChildText, title: r6ChildLabel?.props.title }))
+      JSON.stringify({ swatches: r6SwatchColors, legendItems: r6LegendItems.length, child: r6ChildText, title: r6ChildLabel?.props.title }))
   }
 
   {
@@ -2252,8 +2597,12 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     let r7FallbackCases = {}
     let r7FallbackError = ''
     try {
+      // 第十轮：跨度上限跟着「是否自然年」走，这两个纯函数也必须一起传进去。
+      const naturalYearSrc = r5ArrowDecl('const naturalYearSpanOf = (from, to) => {')
+      const capSrc = r5ArrowDecl('const heatSpanCapOf = (from, to) =>')
       const helpers = new Function('finiteOr', 'HEAT_MAX_SPAN',
-        r7ReqSrc + '\n' + r7FallbackSrc + '\nreturn { heatRequestWindowOf, heatFallbackOf }')(r5FiniteOr, 371 * 86400e3)
+        naturalYearSrc + '\n' + capSrc + '\n' + r7ReqSrc + '\n' + r7FallbackSrc
+        + '\nreturn { heatRequestWindowOf, heatFallbackOf, heatSpanCapOf }')(r5FiniteOr, 366 * 86400e3)
       r7FallbackCases = {
         match: helpers.heatFallbackOf({ from: r7Request.from, to: r7Request.to, clamped: false }, r7Request, r7Now),
         staleWide: helpers.heatFallbackOf({ from: r7Day(2025, 10, 1), to: r7Request.to, clamped: false }, r7Request, r7Now),
@@ -2276,11 +2625,11 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
       && r7FallbackCases.staleNarrow.mode === 'local' && r7FallbackCases.staleNarrow.window?.from === r7Request.from
       && r7FallbackCases.missingWindow.mode === 'local' && r7FallbackCases.missingWindow.window?.to === r7Request.to
       && r7FallbackCases.noRequest.mode === 'host' && r7FallbackCases.noRequest.window === null
-      // 只带 to：起点按 Host 口径回退 12 个月（2026-11-21 → 2025-11-21）；超长窗口截到最近 371 天并置 clamped
+      // 只带 to：起点按 Host 口径回退 12 个月（2026-11-21 → 2025-11-21）；超长窗口截到最近 366 天并置 clamped
       && r7FallbackCases.toOnly?.from === r7Day(2025, 10, 21) && r7FallbackCases.toOnly?.to === r7Day(2026, 10, 21)
       && r7FallbackCases.toOnly?.clamped === false
       && r7FallbackCases.clamped.clamped === true
-      && r7FallbackCases.clamped.to - r7FallbackCases.clamped.from === 371 * 86400e3,
+      && r7FallbackCases.clamped.to - r7FallbackCases.clamped.from === 366 * 86400e3,
       r7FallbackError !== '' ? r7FallbackError : JSON.stringify(r7FallbackCases))
   }
 
@@ -2463,8 +2812,8 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
       r7RequestDays > 1
       && r7BeforeClick === r7RequestDays
       && r7AfterCells.length === r7RequestDays
-      // 点击日前一天的数据来自缓存（新快照窗口里没有它）→ 仍着色为高档
-      && r7AfterDayCells.length === 1 && String(r7AfterDayCells[0].props.fill) === 'var(--uq-heat-4)'
+      // 点击日前一天的数据来自缓存（新快照窗口里没有它）→ 仍着色为最高档
+      && r7AfterDayCells.length === 1 && String(r7AfterDayCells[0].props.fill) === 'var(--uq-heat-10)'
       && r5Text(r5Tree).includes('仅提供') === false
       && r6Param(r7AfterUrl, 'from') === new Date(r7FirstDayKey + 'T00:00:00').getTime()
       && r6Param(r7AfterUrl, 'to') === new Date(r7FirstDayKey + 'T00:00:00').getTime() + 86400e3,
@@ -2493,7 +2842,7 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     const r7OutCell = r7SliceCells.find((cell) => String(cell.props['aria-label']).startsWith(r7OutKey))
     const r7FilledCells = r7SliceCells.filter((cell) => String(cell.props.fill).startsWith('var(--uq-heat-'))
     check('client r7: local fallback slices the returned series to the requested window and zero-pads the rest',
-      r7TodayCell !== undefined && String(r7TodayCell.props.fill) === 'var(--uq-heat-4)'
+      r7TodayCell !== undefined && String(r7TodayCell.props.fill) === 'var(--uq-heat-10)'
       && r7OutCell === undefined
       && r7SliceCells.length === Math.round((r6Tomorrow - r6MonthsAgo(3)) / 86400e3)
       && r7FilledCells.length === 1,
@@ -2584,6 +2933,8 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
       kCarry: r7Compact(999950), k999999: r7Compact(999999), oneM: r7Compact(1000000),
       m: r7Compact(1234567), m12: r7Compact(1200000), m34: r7Compact(3400000), mBig: r7Compact(1200000000),
       mMax: r7Compact(999999999), twelveM: r7Compact(12500000),
+      // 第十轮：新增 B 档，并沿用「四舍五入后满 1000 进位到下一单位」的规则。
+      mJust: r7Compact(999949999), bCarry: r7Compact(999950000), bBig: r7Compact(9876543210),
       missing: r7Compact(undefined), exact: r7Exact(1234567), exactSmall: r7Exact(830), exactMissing: r7Exact(undefined),
     } : {}
     const r7ExactBig = (1234567).toLocaleString()
@@ -2600,14 +2951,16 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     const r7TokensCell = r7DayCells[2]
     const r7CacheCell = r7DayCells[3]
     const r7RequestsCell = r7DayCells[1]
-    check('client r7: token values render K/M with the exact thousands value in title (counts stay exact)',
+    check('client r7: token values render K/M/B with the exact thousands value in title (counts stay exact)',
       r7FormatError === ''
       && r7Formatted.zero === '0' && r7Formatted.plain === '999' && r7Formatted.k === '1.2K' && r7Formatted.k12 === '12.3K'
       && r7Formatted.k999 === '999K' && r7Formatted.kMax === '999.9K'
-      // 999,950 → 1M（进位到下一单位）、999,999 → 1M、1,000,000 → 1M、1.2e9 → 1200M（最大单位 M）
+      // 999,950 → 1M（进位到下一单位）、999,999 → 1M、1,000,000 → 1M
       && r7Formatted.kCarry === '1M' && r7Formatted.k999999 === '1M' && r7Formatted.oneM === '1M'
       && r7Formatted.m === '1.2M' && r7Formatted.m12 === '1.2M' && r7Formatted.m34 === '3.4M'
-      && r7Formatted.mBig === '1200M' && r7Formatted.mMax === '1000M' && r7Formatted.twelveM === '12.5M'
+      // 第十轮：M 档上限 999.9M，再进位就是 B 档；1.2e9 不再显示 1200M 而是 1.2B
+      && r7Formatted.mJust === '999.9M' && r7Formatted.mBig === '1.2B' && r7Formatted.mMax === '1B'
+      && r7Formatted.bCarry === '1B' && r7Formatted.bBig === '9.9B' && r7Formatted.twelveM === '12.5M'
       && r7Formatted.missing === '—'
       && r7Formatted.exact === r7ExactBig && r7Formatted.exactSmall === '830' && r7Formatted.exactMissing === '—'
       && r7TotalCard !== undefined && r7TotalCard.title === r7ExactBig
@@ -2718,10 +3071,6 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     const r7LegendPairs = r7LegendNodes
       .map((node) => ({ title: String(node.props.title), aria: String(node.props['aria-label'] ?? '') }))
       .filter((entry) => entry.title.includes('tokens'))
-    const r7BandsNode = r5All(r5Tree).find((node) => node.tag === 'p'
-      && String(node.props.className ?? '').includes('uq-heat-bands'))
-    const r7BandsTitle = String(r7BandsNode?.props?.title ?? '')
-    const r7BandsVisible = r7BandsNode === undefined ? '' : r5Text(r7BandsNode)
     check('client r7 repair: tooltips show the thousands value inline for bar/line/heat (not only a hidden title)',
       r7BarTipRowsBig.length === 2
       && r7RowTexts(r7BarTipRowsBig[0]).includes('1.2M') && r7BarTotalExact.join('').includes(r7ExactBig)
@@ -2733,24 +3082,21 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
       // 阈值 >999 的图例：title 带千分位精确区间、aria-label 与 title 一致
       && r7LegendPairs.length === 2 && r7LegendPairs.every((entry) => entry.title.includes(',') && entry.title.includes('（'))
       && r7LegendPairs.every((entry) => entry.aria === entry.title)
-      // 可见档位行：紧凑显示，但 hover title 是精确区间
-      && r7BandsTitle.includes(',') && r7BandsVisible.includes('1.2M') && !r7BandsVisible.includes(',')
       && clientSrc.includes("className: 'uq-tip-exact'")
       && /\.uq-tip-exact \{[^}]*font-size: 10px/.test(clientSrc)
       && clientSrc.includes('const tipTokenRow = (t, label, value) => {'),
       JSON.stringify({
         barText: r7BarTipRowsBig.map((row) => r7RowTexts(row)), barExact: [r7BarTotalExact, r7BarModelExact],
         barAria: r7BarSegmentAria, lineExact: r7LineExact, lineAria: r7LineDotAria, heatExact: r7HeatExact,
-        legendTitles: r7LegendPairs.map((entry) => entry.title), bandsTitle: r7BandsTitle, bandsVisible: r7BandsVisible,
+        legendTitles: r7LegendPairs.map((entry) => entry.title),
       }))
   }
 
   {
-    // RA-F2/t7：热力图图例档位 title/aria 补精确区间（阈值 >999），可见档位行保持紧凑；
-    // 可见档位行的 hover title 也换成千分位精确区间。
+    // RA-F2/t7（第十一轮更新）：热力图图例各档的 title/aria 带千分位精确区间——
+    // 这是档位区间**唯一**的说明途径（原先那行可见的「档位：…」已按要求移除）。
     const r7LevelSrc = r5ArrowDecl('const heatLevelTextOf = (t, bounds, level) => {')
     const r7RangeSrc = r5ArrowDecl('const heatLevelRangeOf = (bounds, level) => {')
-    const r7BandsSrc = r5ArrowDecl('const heatBandsTextOf = (bounds, exact = false) => {')
     const r7T = (key, params) => {
       const dict = {
         heatNoData: '暂无数据', heatRange: '{from}–{to} tokens', heatRangeTop: '{from} tokens 及以上',
@@ -2762,38 +3108,33 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     let r7Level = {}
     let r7LevelError = ''
     try {
-      const helpers = new Function('fmtTokensCompact', 'fmtExact', 'trimTrailingZero',
-        r7RangeSrc + '\n' + r7LevelSrc + '\n' + r7BandsSrc + '\nreturn { heatLevelTextOf, heatBandsTextOf }')(
+      const helpers = new Function('fmtTokensCompact', 'fmtExact', 'trimTrailingZero', 'HEAT_LEVELS',
+        r7RangeSrc + '\n' + r7LevelSrc + '\nreturn { heatLevelTextOf }')(
         (value) => (value >= 1e6 ? '1.2M' : value >= 1000 ? Math.round(value / 100) / 10 + 'K' : String(value)),
         (value) => Math.round(value).toLocaleString(),
         (text) => (text.endsWith('.0') ? text.slice(0, -2) : text),
+        10,
       )
-      const bounds = { b0: 12345, b1: 20000, b2: 30000 }
+      // 第十一轮：阈值结构改为 {thresholds}（9 个十分位阈值），换算出 10 档区间。
+      const bounds = { thresholds: [12345, 20000, 30000, 40000, 50000, 60000, 70000, 80000, 90000] }
       r7Level = {
         first: helpers.heatLevelTextOf(r7T, bounds, 1),
-        top: helpers.heatLevelTextOf(r7T, bounds, 4),
-        bands: helpers.heatBandsTextOf(bounds),
-        // 同一函数 exact=true → 千分位精确区间串（可见行 title 用它）
-        bandsExact: helpers.heatBandsTextOf(bounds, true),
-        small: helpers.heatLevelTextOf(r7T, { b0: 5, b1: 10, b2: 20 }, 2),
+        top: helpers.heatLevelTextOf(r7T, bounds, 10),
+        small: helpers.heatLevelTextOf(r7T, { thresholds: [5, 10, 20, 30, 40, 50, 60, 70, 80] }, 1),
       }
     } catch (error) {
       r7LevelError = String(error?.message || error)
     }
-    check('client r7 repair: heat legend title carries the exact token band while the visible line stays compact',
+    check('client r11: heat legend swatch titles carry the exact token band (only place it is explained)',
       r7LevelError === ''
       // 档位 title/aria：紧凑区间 + 括号精确区间（阈值 >999 → 精确值带千分位）
       && r7Level.first.includes('12.3K') && r7Level.first.includes('（1–12,344）')
-      && r7Level.top.includes('30K tokens 及以上') && r7Level.top.includes('（30,000+）')
+      && r7Level.top.includes('90K tokens 及以上') && r7Level.top.includes('（90,000+）')
       // 小数值时紧凑 = 精确，不叠加括号
-      && !r7Level.small.includes('（') && r7Level.small.includes('5–9')
-      // 可见档位行保持紧凑（无千分位逗号），同一区间的 exact 串才有逗号
-      && !r7Level.bands.includes(',') && r7Level.bands.includes('–')
-      && r7Level.bandsExact.includes('12,344') && r7Level.bandsExact.includes('19,999')
-      && r7Level.bandsExact.includes('30,000+')
+      && !r7Level.small.includes('（') && r7Level.small.includes('1–4')
       && clientSrc.includes('const exactRange = range.to === undefined')
-      && clientSrc.includes('const bandsExact = heatBandsTextOf(bounds, true)')
-      && clientSrc.includes('title: bandsExact === null ? undefined : t(\'heatBands\', { bands: bandsExact })'),
+      // 可见的档位文字行已移除：不再有这一行的渲染与文案
+      && !clientSrc.includes('heatBands') && !clientSrc.includes('uq-heat-bands'),
       r7LevelError !== '' ? r7LevelError : JSON.stringify(r7Level))
   }
 
@@ -2840,15 +3181,17 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     } catch (error) {
       r7TierError = String(error?.message ?? error)
     }
-    const r7TierMapping = r7TierOf === undefined ? [] : [1, 7, 35, 36, 100, 101, 200, 201, 372]
+    const r7TierMapping = r7TierOf === undefined ? [] : [1, 7, 35, 36, 100, 101, 200, 201, 366]
       .map((days) => ({ days, ...r7TierOf(days) }))
     const r7TierCells = r7TierMapping.map((entry) => entry.cell)
     const r7TierMonotonic = r7TierCells.every((cell, index) => index === 0 || cell <= r7TierCells[index - 1])
     check('client r7: heat cell size shrinks in tiers as the window grows (pitch/rx follow)',
       r7TierError === ''
-      && JSON.stringify(r7TierCells) === JSON.stringify([20, 20, 20, 14, 14, 11, 11, 8, 8])
+      && JSON.stringify(r7TierCells) === JSON.stringify([20, 20, 20, 18, 18, 16, 16, 13, 13])
       && r7TierMapping.every((entry) => entry.pitch === entry.cell + (entry.cell >= 20 ? 3 : 2))
       && r7TierMapping.every((entry) => entry.rx === (entry.cell >= 14 ? 3 : 2))
+      // 第十轮：最小档也至少 11px（原 8px 在一年视图里太小）。
+      && Math.min(...r7TierCells) >= 11
       && r7TierMonotonic
       && /const metrics = heatSizeTierOf\(days.length\)/.test(clientSrc)
       && clientSrc.includes('height: HEAT_TOP + 7 * metrics.pitch + 4')
@@ -2857,7 +3200,7 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
   }
 
   {
-    // ⑥ 渲染层：近三月窗口取 14px 档、行高按同档 pitch；单日窗口放大到 20px 档。
+    // ⑥ 渲染层：近三月窗口取 18px 档、行高按同档 pitch；单日窗口放大到 20px 档。
     const r7HeatCellsIn = (tree) => r5All(tree).filter((node) => node.tag === 'rect'
       && String(node.props.className ?? '') === 'uq-heat-cell')
     const r7ExpectedDays = Math.round((r6Tomorrow - r6MonthsAgo(3)) / 86400e3)
@@ -2868,11 +3211,11 @@ check('DEF-7: first quota open returns local shell without awaiting upstream',
     r5Click(r6ButtonIn(r5Tree, 'uq-heat-range-tabs', '自定义'))
     r5Tree = await r5Settle(r5Page, r5Props)
     const r7OneDayCells = r7HeatCellsIn(r5Tree)
-    check('client r7: a one-day heat window renders one 20px cell while the quarter window uses the 14px tier',
+    check('client r7: a one-day heat window renders one 20px cell while the quarter window uses the 18px tier',
       r7ExpectedDays > 1
       && r7QuarterCells.length === r7ExpectedDays
-      && r7QuarterCells.every((cell) => cell.props.width === 14 && cell.props.height === 14)
-      && r7QuarterSvg.props.height === 20 + 7 * 16 + 4
+      && r7QuarterCells.every((cell) => cell.props.width === 18 && cell.props.height === 18)
+      && r7QuarterSvg.props.height === 20 + 7 * 20 + 4
       && r7OneDayCells.length === 1
       && r7OneDayCells[0].props.width === 20 && r7OneDayCells[0].props.height === 20,
       JSON.stringify({

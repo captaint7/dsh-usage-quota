@@ -28,7 +28,7 @@
  * when unbounded) with its exact window announced as heatmapWindow
  * {from, to, clamped} so the client can lay the grid out precisely. The heatmap
  * also accepts its own optional half-open window via hfrom/hto (same parsing
- * rules, 371-day cap, inverted requests collapse to zero width): when either
+ * rules, 366-day cap, inverted requests collapse to zero width): when either
  * bound is present the heatmap — and only the heatmap — follows it instead of
  * from/to, so the chart can zoom without re-scoping every other snapshot block.
  *
@@ -45,6 +45,10 @@ import {
 const SNAPSHOT_PATH = '/usage-quota/api/snapshot'
 const QUOTA_PATH = '/usage-quota/api/quota'
 const CONFIG_PATH = '/usage-quota/api/config'
+/** 按需拉取「全量」最近请求明细（不进 3 秒轮询）。 */
+const RECENT_PATH = '/usage-quota/api/recent'
+/** 快照里最多带回的最新请求条数；更大的量走 RECENT_PATH。 */
+const RECENT_SNAPSHOT_MAX = 100
 
 const FIVE_HOURS = 5 * 3600e3
 const SEVEN_DAYS = 7 * 86400e3
@@ -791,6 +795,22 @@ export async function apply(ctx, config) {
   }
 
   /**
+   * How many newest request rows the periodic snapshot carries (`?rlimit=N`).
+   * Measured on a real ledger: one row is ~211 bytes, so 100 rows ≈ 21 KB per
+   * 3 s poll — cheap. Anything larger goes through the on-demand /recent route
+   * instead, because a full list of this profile's 6k+ rows would be >1 MB on
+   * every poll.
+   */
+  const parseRecentLimit = (request) => {
+    try {
+      const raw = new URL(request.url).searchParams.get('rlimit')
+      const n = Number.parseInt(raw ?? '', 10)
+      if (!Number.isSafeInteger(n) || n <= 0) return RECENT_SNAPSHOT_MAX
+      return Math.min(n, RECENT_SNAPSHOT_MAX)
+    } catch { return RECENT_SNAPSHOT_MAX }
+  }
+
+  /**
    * Half-open [from, to) window (epoch ms) the per-day heatmap series covers,
    * announced to the client as snapshot.heatmapWindow so it can lay out the
    * grid without guessing. `range` here is the heatmap's own request (see
@@ -799,12 +819,29 @@ export async function apply(ctx, config) {
    *   [first day of 11 months ago, tomorrow 00:00) — still the full window;
    * - ranged request: [range.from ?? (to minus 12 months), min(range.to ?? tomorrow, tomorrow))
    *   so the heatmap follows the range it was given, never covering future days;
-   * - any window longer than 371 days is cut to its most recent 371 days and
+   * - the span cap is NOT a fixed day count: a request that is exactly one natural
+   *   year (local Jan 1 00:00 → next Jan 1 00:00) keeps that whole year (365 days,
+   *   366 in a leap year); anything else is cut to its most recent 366 days and
    *   flagged clamped (the client still gets a bounded number of day cells);
    *   an inverted request (from > to after the tomorrow clamp) collapses to a
    *   zero-width window at `to` — an empty series, never a negative span.
    */
-  const HEATMAP_MAX_SPAN = 371 * 86400e3
+  const HEATMAP_MAX_SPAN = 366 * 86400e3
+  /**
+   * 当区间正好是一个自然年时返回该年的跨度（平年 365 天 / 闰年 366 天），否则
+   * undefined。自然年的判定用本地日历：起点必须是 1 月 1 日 00:00:00.000，
+   * 终点必须是次年 1 月 1 日 00:00:00.000 —— 只看天数会被闰年/跨时区误判。
+   */
+  const naturalYearSpanOf = (from, to) => {
+    if (!Number.isFinite(from) || !Number.isFinite(to)) return undefined
+    const start = new Date(from)
+    if (start.getMonth() !== 0 || start.getDate() !== 1) return undefined
+    if (start.getHours() !== 0 || start.getMinutes() !== 0 || start.getSeconds() !== 0 || start.getMilliseconds() !== 0) return undefined
+    const end = new Date(start.getFullYear() + 1, 0, 1).getTime()
+    return to === end ? end - from : undefined
+  }
+  /** 窗口跨度上限：自然年以该年为准，其余区间最多 366 天。 */
+  const heatSpanCapOf = (from, to) => naturalYearSpanOf(from, to) ?? HEATMAP_MAX_SPAN
   const shiftMonths = (time, months) => {
     const date = new Date(time)
     return new Date(date.getFullYear(), date.getMonth() + months, date.getDate()).getTime()
@@ -820,8 +857,10 @@ export async function apply(ctx, config) {
     const end = Math.min(to ?? tomorrow, tomorrow)
     let start = from ?? shiftMonths(end, -12)
     let clamped = false
-    if (start < end - HEATMAP_MAX_SPAN) {
-      start = end - HEATMAP_MAX_SPAN
+    // 上限跟着所选区间走：自然年整年不截断（平年 365 / 闰年 366），其余最多 366 天。
+    const cap = heatSpanCapOf(from, end)
+    if (start < end - cap) {
+      start = end - cap
       clamped = true
     }
     if (start > end) start = end
@@ -849,7 +888,13 @@ export async function apply(ctx, config) {
     return [...days.values()].sort((left, right) => (left.d < right.d ? -1 : left.d > right.d ? 1 : 0))
   }
 
-  const buildSnapshot = (range) => {
+  /**
+   * @param {{from?: number, to?: number, hfrom?: number, hto?: number}} range
+   * @param {number} recentLimit how many newest request rows to embed; the
+   *   periodic snapshot passes RECENT_SNAPSHOT_MAX, the on-demand /recent route
+   *   passes Infinity to return the whole range.
+   */
+  const buildSnapshot = (range, recentLimit = RECENT_SNAPSHOT_MAX) => {
     const now = Date.now()
     const from = range?.from
     const to = range?.to
@@ -877,7 +922,8 @@ export async function apply(ctx, config) {
       stepCounts.set(line.sessionId, (stepCounts.get(line.sessionId) ?? 0) + 1)
     }
     const recent = []
-    const start = Math.max(0, scopeLines.length - 60)
+    // recentLimit = Infinity collapses the lower bound to 0 → the whole range.
+    const start = Math.max(0, scopeLines.length - recentLimit)
     for (let index = scopeLines.length - 1; index >= start; index -= 1) {
       const line = scopeLines[index]
       const meta = sessions.get(line.sessionId)
@@ -1136,6 +1182,10 @@ export async function apply(ctx, config) {
   }
 
   const buildWindow = (providerId, windowId, now, officialEntry) => {
+    // The panel lets the user hide a window. A hidden window is not produced at
+    // all: user choice wins even when the official API has data for it.
+    const manual = pluginConfig.providers?.[providerId]?.windows?.[windowId]
+    if (manual?.hidden === true) return undefined
     const local = localWindowStats(providerId, now, windowId)
     const base = { id: windowId, localTokens: local.tokens, localRequests: local.requests, localSince: local.earliest }
     const official = officialEntry?.status === 'ok'
@@ -1153,7 +1203,6 @@ export async function apply(ctx, config) {
         exceeded: official.exceeded === true,
       }
     }
-    const manual = pluginConfig.providers?.[providerId]?.windows?.[windowId]
     if (manual !== undefined && Number.isFinite(manual.limit) && manual.limit > 0) {
       const kind = manual.kind === 'rolling' ? 'rolling' : manual.kind === 'fixed' ? 'fixed' : undefined
       const manualReset = Number.isFinite(manual.resetAt) && manual.resetAt > 0
@@ -1225,14 +1274,24 @@ export async function apply(ctx, config) {
     // line logged with provider 'unknown' but a recognizable model id joins
     // the inferred provider's card instead of a stray 'unknown' card.
     for (const line of lines) ids.add(displayProvider(line))
-    const cards = [...ids].sort().map((id) => ({
-      id,
-      displayName: PROVIDER_DISPLAY[id] ?? id,
-      official: official[id] !== undefined
-        ? { status: official[id].status, stale: official[id].stale === true, message: official[id].message, fetchedAt: official[id].fetchedAt }
-        : { status: 'none' },
-      windows: ['5h', '7d', 'month'].map((windowId) => buildWindow(id, windowId, now, official[id])),
-    }))
+    // Providers registered in the manual config always get a card; that is how
+    // the settings panel adds one. A `hidden: true` entry drops the card
+    // entirely (user choice wins over official data), and buildWindow drops
+    // individually hidden windows.
+    for (const id of Object.keys(pluginConfig.providers ?? {})) ids.add(id)
+    const cards = [...ids]
+      .filter((id) => pluginConfig.providers?.[id]?.hidden !== true)
+      .sort()
+      .map((id) => ({
+        id,
+        displayName: PROVIDER_DISPLAY[id] ?? id,
+        official: official[id] !== undefined
+          ? { status: official[id].status, stale: official[id].stale === true, message: official[id].message, fetchedAt: official[id].fetchedAt }
+          : { status: 'none' },
+        windows: ['5h', '7d', 'month']
+          .map((windowId) => buildWindow(id, windowId, now, official[id]))
+          .filter((window) => window !== undefined),
+      }))
     return {
       generatedAt: now,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -1264,26 +1323,40 @@ export async function apply(ctx, config) {
         if (providerId === '__proto__' || providerId === 'constructor' || providerId === 'prototype') {
           throw new Error(`无效的供应商名称：${providerId}`)
         }
-        if (entry === null || typeof entry !== 'object') continue
+        if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
         const windows = entry.windows
-        if (windows === null || typeof windows !== 'object') continue
         const kept = {}
-        for (const [windowId, window] of Object.entries(windows)) {
-          if (!WINDOW_IDS.has(windowId) || window === null || typeof window !== 'object') continue
-          const limit = window.limit === undefined || window.limit === null || window.limit === '' ? undefined : finite(window.limit)
-          if (window.limit !== undefined && window.limit !== null && window.limit !== '' && (limit === undefined || limit <= 0)) {
-            throw new Error(`${providerId} ${windowId} 的上限必须是正数`)
+        if (windows !== null && typeof windows === 'object' && !Array.isArray(windows)) {
+          for (const [windowId, window] of Object.entries(windows)) {
+            if (!WINDOW_IDS.has(windowId) || window === null || typeof window !== 'object') continue
+            const limit = window.limit === undefined || window.limit === null || window.limit === '' ? undefined : finite(window.limit)
+            if (window.limit !== undefined && window.limit !== null && window.limit !== '' && (limit === undefined || limit <= 0)) {
+              throw new Error(`${providerId} ${windowId} 的上限必须是正数`)
+            }
+            const resetAt = window.resetAt === undefined || window.resetAt === null || window.resetAt === '' ? undefined : finite(window.resetAt)
+            if (window.resetAt !== undefined && window.resetAt !== null && window.resetAt !== '' && (resetAt === undefined || resetAt <= 0)) {
+              throw new Error(`${providerId} ${windowId} 的重置时刻必须是 epoch 毫秒`)
+            }
+            const kind = window.kind === 'rolling' ? 'rolling' : window.kind === 'fixed' ? 'fixed' : undefined
+            const hidden = window.hidden === true
+            // A bare kind without limit/resetAt/hidden changes nothing and is dropped.
+            if (limit === undefined && resetAt === undefined && !hidden) continue
+            kept[windowId] = {
+              ...(limit !== undefined ? { limit } : {}),
+              ...(resetAt !== undefined ? { resetAt } : {}),
+              ...(kind !== undefined ? { kind } : {}),
+              ...(hidden ? { hidden: true } : {}),
+            }
           }
-          const resetAt = window.resetAt === undefined || window.resetAt === null || window.resetAt === '' ? undefined : finite(window.resetAt)
-          if (window.resetAt !== undefined && window.resetAt !== null && window.resetAt !== '' && (resetAt === undefined || resetAt <= 0)) {
-            throw new Error(`${providerId} ${windowId} 的重置时刻必须是 epoch 毫秒`)
-          }
-          const kind = window.kind === 'rolling' ? 'rolling' : window.kind === 'fixed' ? 'fixed' : undefined
-          // A bare kind without limit/resetAt changes nothing and is dropped.
-          if (limit === undefined && resetAt === undefined) continue
-          kept[windowId] = { ...(limit !== undefined ? { limit } : {}), ...(resetAt !== undefined ? { resetAt } : {}), ...(kind !== undefined ? { kind } : {}) }
         }
-        if (Object.keys(kept).length > 0) normalized.providers[providerId] = { windows: kept }
+        // The provider key itself is the registration: an entry with no windows
+        // and no hidden flag is still stored, so a provider the settings panel
+        // added keeps a card even before it logs any traffic or returns official
+        // quota data.
+        normalized.providers[providerId] = {
+          ...(entry.hidden === true ? { hidden: true } : {}),
+          windows: kept,
+        }
       }
     }
     if (body.providerRules !== undefined) {
@@ -1369,8 +1442,18 @@ export async function apply(ctx, config) {
     scope.effect(() => server.register({
       kind: 'exact',
       path: SNAPSHOT_PATH,
-      resource: async (request) => Response.json(buildSnapshot(parseRange(request))),
+      resource: async (request) => Response.json(buildSnapshot(parseRange(request), parseRecentLimit(request))),
     }), 'usage-quota: snapshot route')
+    // 「全量」最近请求明细：只在这一档被选中时按需拉取一次，不参与每 3 秒的轮询。
+    // 返回 rows + total，客户端据此提示「共 N 条」并分批渲染。
+    scope.effect(() => server.register({
+      kind: 'exact',
+      path: RECENT_PATH,
+      resource: async (request) => {
+        const snapshot = buildSnapshot(parseRange(request), Infinity)
+        return Response.json({ rows: snapshot.recent, total: snapshot.counts.lines })
+      },
+    }), 'usage-quota: recent route')
     scope.effect(() => server.register({
       kind: 'exact',
       path: QUOTA_PATH,
