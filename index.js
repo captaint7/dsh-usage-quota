@@ -45,10 +45,12 @@ import {
 const SNAPSHOT_PATH = '/usage-quota/api/snapshot'
 const QUOTA_PATH = '/usage-quota/api/quota'
 const CONFIG_PATH = '/usage-quota/api/config'
-/** 按需拉取「全量」最近请求明细（不进 3 秒轮询）。 */
+/** 按需拉取「最近请求明细」的增量行（不进常规快照请求）。 */
 const RECENT_PATH = '/usage-quota/api/recent'
-/** 快照里最多带回的最新请求条数；更大的量走 RECENT_PATH。 */
+/** 快照里最多带回的最新请求条数（面板默认只显示 10 条，更多走 RECENT_PATH）。 */
 const RECENT_SNAPSHOT_MAX = 100
+/** RECENT_PATH 单次最多返回的行数：约 1 MB，挡住 rlimit=天文数字 的请求。 */
+const RECENT_ROUTE_MAX = 5000
 
 const FIVE_HOURS = 5 * 3600e3
 const SEVEN_DAYS = 7 * 86400e3
@@ -801,13 +803,13 @@ export async function apply(ctx, config) {
    * instead, because a full list of this profile's 6k+ rows would be >1 MB on
    * every poll.
    */
-  const parseRecentLimit = (request) => {
+  const parseRecentLimit = (request, cap = RECENT_SNAPSHOT_MAX) => {
     try {
       const raw = new URL(request.url).searchParams.get('rlimit')
       const n = Number.parseInt(raw ?? '', 10)
-      if (!Number.isSafeInteger(n) || n <= 0) return RECENT_SNAPSHOT_MAX
-      return Math.min(n, RECENT_SNAPSHOT_MAX)
-    } catch { return RECENT_SNAPSHOT_MAX }
+      if (!Number.isSafeInteger(n) || n <= 0) return cap
+      return Math.min(n, cap)
+    } catch { return cap }
   }
 
   /**
@@ -1089,7 +1091,7 @@ export async function apply(ctx, config) {
         if (!result.ok) { providers['kimi-coding'] = { status: 'error', message: result.message, code: result.code, windows: [] }; return }
         const windows = parseKimiUsage(result.body)
         providers['kimi-coding'] = windows.length > 0
-          ? { status: 'ok', windows, fetchedAt: Date.now() }
+          ? { status: 'ok', windows, fetchedAt: Date.now(), url: KIMI_USAGE_URL }
           : { status: 'error', message: '官方接口返回了无法识别的内容', code: 'BAD_PAYLOAD', windows: [] }
       }))
     }
@@ -1100,7 +1102,7 @@ export async function apply(ctx, config) {
         if (!result.ok) { providers['opencode-go'] = { status: 'error', message: result.message, code: result.code, windows: [] }; return }
         const windows = parseOpenCodeGo(result.body)
         providers['opencode-go'] = windows.length > 0
-          ? { status: 'ok', windows, fetchedAt: Date.now() }
+          ? { status: 'ok', windows, fetchedAt: Date.now(), url: OPENCODE_GO_USAGE_URL }
           : { status: 'error', message: '官方接口返回了无法识别的内容', code: 'BAD_PAYLOAD', windows: [] }
       }))
     }
@@ -1201,6 +1203,8 @@ export async function apply(ctx, config) {
         resetAt: official.resetAt,
         resetSource: official.resetAt !== undefined ? 'official-api' : 'unknown',
         exceeded: official.exceeded === true,
+        // 第十五轮：把数据来源的官方接口地址一并下发，前端在「官方 API」标记上悬浮可见。
+        apiUrl: typeof officialEntry.url === 'string' && officialEntry.url !== '' ? officialEntry.url : undefined,
       }
     }
     if (manual !== undefined && Number.isFinite(manual.limit) && manual.limit > 0) {
@@ -1286,7 +1290,7 @@ export async function apply(ctx, config) {
         id,
         displayName: PROVIDER_DISPLAY[id] ?? id,
         official: official[id] !== undefined
-          ? { status: official[id].status, stale: official[id].stale === true, message: official[id].message, fetchedAt: official[id].fetchedAt }
+          ? { status: official[id].status, stale: official[id].stale === true, message: official[id].message, fetchedAt: official[id].fetchedAt, url: official[id].url }
           : { status: 'none' },
         windows: ['5h', '7d', 'month']
           .map((windowId) => buildWindow(id, windowId, now, official[id]))
@@ -1450,7 +1454,9 @@ export async function apply(ctx, config) {
       kind: 'exact',
       path: RECENT_PATH,
       resource: async (request) => {
-        const snapshot = buildSnapshot(parseRange(request), Infinity)
+        // 第十三轮：按 rlimit 只回最新的 N 条（原先固定回全量，配合「再展示 N 条」会每次
+        // 拖整段区间 —— 实测 6k+ 行约 1.3 MB）。total 仍是该区间的总行数，供「共 N 条」显示。
+        const snapshot = buildSnapshot(parseRange(request), parseRecentLimit(request, RECENT_ROUTE_MAX))
         return Response.json({ rows: snapshot.recent, total: snapshot.counts.lines })
       },
     }), 'usage-quota: recent route')

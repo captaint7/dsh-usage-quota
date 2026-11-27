@@ -48,21 +48,17 @@ window.__ModuleLoader__.load({
     const SNAPSHOT_URL = '/usage-quota/api/snapshot'
     const QUOTA_URL = '/usage-quota/api/quota'
     const CONFIG_URL = '/usage-quota/api/config'
-    /** 「全量」最近请求明细的按需路由（不进常规快照请求）。 */
+    /** 最近请求明细的按需路由（不进常规快照请求），支持 rlimit 取最新 N 条。 */
     const RECENT_URL = '/usage-quota/api/recent'
-    /** 最近请求明细的条数档位；'all' 走按需路由 + 分批渲染。 */
-    const RECENT_LIMITS = [10, 15, 20, 50, 100, 'all']
     /**
-     * 每次快照统一索要的行数 = 预设里最大的有限档。
-     * 第十一轮修正：原先按「当前档位」要行数，取消轮询后就出了问题——切到更大的档位
-     * 不会重新请求，快照里还是旧档位那几行，`slice(0, N)` 自然看不出变化。
-     * 统一按最大档要（100 行约 21 KB，且现在只在用户刷新时才请求），
-     * 切换 10/15/20/50/100 全部由客户端切片，零请求、即时生效。
+     * 第十三轮：撤掉 10/15/20/50/100/全量 快捷档位，改成「默认 10 条 + 底部再展示 N 条」。
+     * 每次追加的条数（默认 10）可由用户在底部输入框改成 12、100 等，持久化到 localStorage。
      */
-    const RECENT_SNAPSHOT_ASK = Math.max(...RECENT_LIMITS.filter((value) => typeof value === 'number'))
-    /** 全量视图每次追加渲染的行数：实测全量可达 6k+ 行，一次铺满会卡住主线程。 */
-    const RECENT_PAGE = 500
-    const LS_RECENT_LIMIT = 'dsh-usage-quota:recentLimit'
+    const RECENT_DEFAULT_SHOWN = 10
+    const RECENT_STEP_DEFAULT = 10
+    /** 单次追加上限：与 Host 的 RECENT_ROUTE_MAX 对齐，避免输入 100000 拉爆。 */
+    const RECENT_STEP_MAX = 5000
+    const LS_RECENT_STEP = 'dsh-usage-quota:recentStep'
     /** 第十轮：热力图维度（日 / 周）。 */
     const LS_HEAT_GRAIN = 'dsh-usage-quota:heatGranularity'
     /** 功能 1/3/6：折叠状态、模块顺序、时间维度的 localStorage 键（契约 §7.3）。 */
@@ -116,8 +112,10 @@ window.__ModuleLoader__.load({
       empty: '还没有统计到模型请求，开始一段对话后这里会显示用量。',
       kpiTokens: 'Token 用量',
       kpiHit: '缓存命中率',
+      kpiCacheHit: '缓存命中数',
       kpiTotal: '累计 Token',
       kpiTotalHit: '累计缓存命中率',
+      kpiCacheHitTotal: '累计缓存命中数',
       kpiPeakDay: '单日峰值',
       subRequests: '{n} 次请求',
       subIn: '输入 {in_}',
@@ -137,6 +135,7 @@ window.__ModuleLoader__.load({
       kindRolling: '滚动',
       kindFixed: '固定',
       kindApi: '官方接口',
+      apiUrlHint: '官方 API：{url}',
       used: '已用',
       limit: '上限',
       remaining: '剩余',
@@ -175,6 +174,7 @@ window.__ModuleLoader__.load({
       colTime: '时间',
       colStartTime: '开始时间',
       colEndTime: '结束时间',
+      /* 第十三轮：占比 / 子对话数等附属说明从行内挪到悬浮提示，表头问号给出对应口径说明。 */
       timeFallbackMark: ' †',
       timeFallbackNote: '当前 Host 未提供区间时间，显示会话终身首末事件时间；重启 DSH 后为区间口径。',
       colKind: '类型',
@@ -182,6 +182,18 @@ window.__ModuleLoader__.load({
       colModel: '模型',
       colSession: '会话',
       expandHint: '点击行展开模型明细；点击表头排序。',
+      expandHintTree: '点击行展开子对话；点击表头排序。',
+      colHintToggle: '查看该列口径说明',
+      colHintClose: '知道了',
+      colTotalHint: '每行是该维度下的 token 合计。展开后的模型子行，悬停合计数字可看精确值与该模型在本行中的占比。',
+      treeColSelfHint: '该对话自身产生的 token（不含子对话）。缩进子行悬停数字可看它占父对话的比例。',
+      treeColTotalHint: '该对话自身 token + 其全部子对话 token 的合计；悬停数字可看精确值与子对话数量。',
+      pageFirst: '首页',
+      pagePrev: '上一页',
+      pageNext: '下一页',
+      pageLast: '尾页',
+      pageInfo: '第 {page} / {total} 页',
+      pageRows: '共 {rows} 条',
       openSession: '跳转',
       openSessionHint: '在 DSH 中跳转到该会话',
       openSessionCurrent: '该会话就是当前会话，无需跳转',
@@ -207,11 +219,12 @@ window.__ModuleLoader__.load({
       hideModule: '隐藏这个模块',
       showModule: '恢复显示这个模块',
       hiddenModules: '已隐藏的模块：',
-      recentLimitLabel: '显示条数：',
-      recentAll: '全量',
       recentRefresh: '重新拉取',
-      recentAllNote: '全量视图不自动刷新（共 {total} 条，已渲染 {shown} 条）。切换条数档位或时间区间会重新拉取。',
-      recentMore: '再显示 {n} 条',
+      recentShown: '已显示 {shown} / 共 {total} 条',
+      recentShowMore: '再展示 {n} 条',
+      recentStepLabel: '每次增加',
+      recentStepUnit: '条',
+      recentAllShown: '已经到末尾了',
       settingsAddProvider: '新增供应商卡片',
       settingsAddProviderHint: '填供应商 id（与 DSH 里的 provider 一致，如 kimi-coding）。新增后即使没有日志流量或官方数据，也会出现一张只含本机统计的卡片。',
       settingsAddProviderPlaceholder: '供应商 id',
@@ -250,7 +263,7 @@ window.__ModuleLoader__.load({
       chartLine: '折线图',
       chartPie: '饼图',
       chartMetricTokens: 'Token 用量',
-      legendToggleHint: '点击显示/隐藏该模型',
+      legendToggleHint: '单击显示/隐藏该模型，双击只看这一个',
       legendAllHidden: '已隐藏全部模型，点击图例恢复显示',
       chartDimModel: '按模型',
       chartDimProvider: '按供应商',
@@ -319,8 +332,10 @@ window.__ModuleLoader__.load({
       empty: 'No model requests recorded yet. Start a conversation and usage appears here.',
       kpiTokens: 'Tokens',
       kpiHit: 'Cache hit rate',
+      kpiCacheHit: 'Cache-hit tokens',
       kpiTotal: 'Total tokens',
       kpiTotalHit: 'Total cache hit rate',
+      kpiCacheHitTotal: 'Total cache-hit tokens',
       kpiPeakDay: 'Peak day',
       subRequests: '{n} requests',
       subIn: 'in {in_}',
@@ -340,6 +355,7 @@ window.__ModuleLoader__.load({
       kindRolling: 'rolling',
       kindFixed: 'fixed',
       kindApi: 'official API',
+      apiUrlHint: 'Official API: {url}',
       used: 'Used',
       limit: 'Limit',
       remaining: 'Remaining',
@@ -385,6 +401,18 @@ window.__ModuleLoader__.load({
       colModel: 'Model',
       colSession: 'Session',
       expandHint: 'Click a row for its model breakdown; click a header to sort.',
+      expandHintTree: 'Click a row to expand its child sessions; click a header to sort.',
+      colHintToggle: 'Show this column definition',
+      colHintClose: 'Got it',
+      colTotalHint: 'Each row totals that dimension. For expanded model sub-rows, hover the total to see the exact value and that model\'s share of the row.',
+      treeColSelfHint: 'Tokens this session produced itself (excluding child sessions). Hover a child row number to see its share of the parent.',
+      treeColTotalHint: 'This session plus all of its child sessions; hover the number for the exact value and the child count.',
+      pageFirst: 'First',
+      pagePrev: 'Previous',
+      pageNext: 'Next',
+      pageLast: 'Last',
+      pageInfo: 'Page {page} of {total}',
+      pageRows: '{rows} rows',
       openSession: 'Go',
       openSessionHint: 'Go to this session in DSH',
       openSessionCurrent: 'This is the session you are viewing',
@@ -410,11 +438,12 @@ window.__ModuleLoader__.load({
       hideModule: 'Hide this module',
       showModule: 'Show this module again',
       hiddenModules: 'Hidden modules:',
-      recentLimitLabel: 'Rows: ',
-      recentAll: 'All',
       recentRefresh: 'Reload',
-      recentAllNote: 'The all-rows view does not auto-refresh ({shown} of {total} rendered). Switching the row count or the time range reloads it.',
-      recentMore: 'Show {n} more',
+      recentShown: '{shown} of {total} rows shown',
+      recentShowMore: 'Show {n} more',
+      recentStepLabel: 'add',
+      recentStepUnit: 'rows each time',
+      recentAllShown: 'end of the list',
       settingsAddProvider: 'Add a provider card',
       settingsAddProviderHint: 'Enter a provider id (the same id DSH uses, e.g. kimi-coding). Once added, a local-only card appears even with no logged traffic or official data.',
       settingsAddProviderPlaceholder: 'Provider id',
@@ -453,7 +482,7 @@ window.__ModuleLoader__.load({
       chartLine: 'Line',
       chartPie: 'Pie',
       chartMetricTokens: 'Token usage',
-      legendToggleHint: 'Click to show/hide this model',
+      legendToggleHint: 'Click to show/hide, double-click to show only this model',
       legendAllHidden: 'All models are hidden; click a legend item to show them again',
       chartDimModel: 'By model',
       chartDimProvider: 'By provider',
@@ -642,10 +671,12 @@ window.__ModuleLoader__.load({
       const raw = lsRead(LS_HIDDEN_MODULES, null)
       return Array.isArray(raw) ? [...new Set(raw.filter((id) => MODULE_IDS.includes(id)))] : []
     }
-    /** 最近请求条数档位：缺省/非法回落 20（原有默认是固定 30 条）。 */
-    const readRecentLimit = () => {
-      const raw = lsRead(LS_RECENT_LIMIT, null)
-      return RECENT_LIMITS.includes(raw) ? raw : 20
+    /** 每次追加的条数：缺省/非法回落 10，夹在 1..RECENT_STEP_MAX。 */
+    const readRecentStep = () => {
+      const raw = lsRead(LS_RECENT_STEP, null)
+      const n = Number.parseInt(String(raw ?? ''), 10)
+      if (!Number.isSafeInteger(n) || n <= 0) return RECENT_STEP_DEFAULT
+      return Math.min(n, RECENT_STEP_MAX)
     }
     /** 热力图维度：缺省/非法回落日视图。 */
     const readHeatGrain = () => {
@@ -842,15 +873,24 @@ window.__ModuleLoader__.load({
       .uq-table th { text-align: right; color: var(--dsw-alias-label-secondary); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); cursor: pointer; user-select: none; white-space: nowrap; }
       .uq-table th:first-child, .uq-table td:first-child { text-align: left; }
       .uq-table th:hover { color: var(--dsw-alias-label-primary); }
-      .uq-table td { padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: right; white-space: nowrap; }
+      /* 第十二轮：单元格统一垂直居中。默认 vertical-align 是 baseline，行高被名称列里
+         24px 高的「跳转」按钮撑高后，数字列的文本会贴着行顶、名称居中，看起来整体错位。 */
+      .uq-table td { padding: 6px 8px; border-bottom: 1px solid var(--dsw-alias-border-l1); text-align: right; white-space: nowrap; vertical-align: middle; }
       .uq-table tbody tr.uq-row:hover { background: var(--dsw-alias-bg-layer-2); cursor: pointer; }
       /* 第五轮：名称单元格内嵌「跳转」控件（第七轮文案由「打开」改为「跳转」），
-         标签文字单独承担省略号，避免按钮被裁掉。 */
+         标签文字单独承担省略号，避免按钮被裁掉。
+         第十二轮：展开箭头 / 名称 / 跳转按钮改由一层 flex 行承载并**统一垂直居中**——
+         原来是三个行内盒各自设 vertical-align（箭头 baseline、文字 bottom、按钮 middle），
+         导致文字比箭头和按钮「陷下去一截」，两张表的按钮落点也不一致。 */
       .uq-row-label { max-width: 340px; }
-      .uq-row-label-text { display: inline-block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+      /* 名称列分两组：left = 箭头 + 名称（吃掉剩余宽度，承载缩进），right = 跳转按钮。
+         这样按钮永远贴在该列右缘，名字长短、会话树层级深浅都不改变它的横向位置。 */
+      .uq-row-label-inner { display: flex; align-items: center; gap: 6px; min-width: 0; line-height: 1.4; }
+      .uq-row-label-lead { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+      .uq-row-label-text { display: block; flex: 0 1 auto; min-width: 0; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       /* RB5-F7：会话跳转按钮按触控目标放大（≥24px 高、≥44px 宽）并给 hover/focus 反馈；
          仍为原生 button，点击 stopPropagation 不会误触发行展开。 */
-      .uq-open-btn { margin-left: 8px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; min-width: 44px; min-height: 24px; padding: 3px 9px; border-radius: 4px; font-size: 11px; line-height: 1.4; vertical-align: middle; touch-action: manipulation; }
+      .uq-open-btn { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; flex: 0 0 auto; min-width: 44px; min-height: 24px; padding: 3px 9px; border-radius: 4px; font-size: 11px; line-height: 1.4; touch-action: manipulation; }
       .uq-open-btn:hover { background: var(--dsw-alias-bg-layer-2); text-decoration: underline; }
       .uq-open-btn:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
       .uq-open-btn[aria-disabled="true"] { color: var(--dsw-alias-label-secondary); cursor: default; text-decoration: none; background: none; }
@@ -858,9 +898,31 @@ window.__ModuleLoader__.load({
          每列一个 <td>，模型名缩进 + 展开图标占位，逐列与表头对齐。 */
       .uq-sub-row > td { background: var(--dsw-alias-bg-layer-2); font-size: 11px; }
       .uq-sub-row > td.uq-sub-label { padding-left: 28px; }
-      .uq-expand { display: inline-block; width: 14px; color: var(--dsw-alias-label-secondary); }
+      /* 第十八轮：展开箭头改成内联 SVG 折角（原 ▸/▾ 文本字形粗细与基线不稳），
+         尺寸盒固定 14×14，展开时旋转 90° 并带过渡；叶子节点用同尺寸小圆点占位。 */
+      .uq-expand { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 14px; height: 14px; color: var(--dsw-alias-label-secondary); }
+      .uq-chevron { transition: transform 0.15s ease; transform-origin: 50% 50%; }
+      .uq-chevron-open { transform: rotate(90deg); }
+      .uq-row:hover .uq-expand { color: var(--dsw-alias-label-primary); }
+      .uq-expand-dot { width: 3px; height: 3px; border-radius: 50%; background: currentColor; opacity: 0.5; }
       .uq-scale-hint { font-size: 11px; margin: 2px 0 12px; }
       .uq-recent-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+      /* 第十四轮：聚合维度分页条（每页 10 条）。 */
+      .uq-pager { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 11px; }
+      .uq-pager .uq-link-btn:disabled { opacity: 0.5; cursor: default; }
+      /* 表头问号 + 点击弹出的口径说明浮层（宿主 position:relative，浮层绝对定位不挤动分页条）。 */
+      .uq-table-host { position: relative; }
+      .uq-hint-btn { margin-left: 4px; padding: 0; width: 14px; height: 14px; box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 50%; background: none; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 9px; line-height: 12px; text-align: center; cursor: pointer; vertical-align: middle; }
+      .uq-hint-btn:hover, .uq-hint-btn.uq-hint-on { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+      .uq-col-hint { position: absolute; z-index: 30; top: 26px; left: 0; max-width: 460px; padding: 8px 10px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l2); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18); font-size: 11px; line-height: 1.6; color: var(--dsw-alias-label-primary); text-align: left; }
+      .uq-col-hint-text { display: block; }
+      .uq-col-hint-close { margin-top: 6px; font-size: 11px; }
+      /* 末页补的占位行：只占高度，不画分隔线、不响应 hover/点击。 */
+      .uq-row-filler > td { border-bottom-color: transparent; }
+      .uq-filler-btn { visibility: hidden; }
+      /* 第十三轮：底部的「再展示 N 条」与自定义步长输入框。 */
+      .uq-recent-more { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+      .uq-recent-step { width: 68px; padding: 2px 6px; font: inherit; font-size: 12px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 4px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
       .uq-recent-bar .uq-tab { padding: 3px 9px; }
       .uq-field { display: grid; grid-template-columns: 150px 1fr 1fr 130px; gap: 8px; align-items: center; margin: 6px 0; font-size: 12px; }
       .uq-input { background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); border: 1px solid var(--dsw-alias-border-l2); border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; }
@@ -1054,10 +1116,12 @@ window.__ModuleLoader__.load({
     function QuotaWindow({ t, win, timezone, onExpire }) {
       const ratio = win.ratio
       const exhausted = win.exceeded === true || (ratio !== undefined && ratio >= 1)
+      // 第十五轮：数据来自官方接口时，来源标 / 状态标悬浮显示该接口地址。
+      const apiTitle = typeof win.apiUrl === 'string' && win.apiUrl !== '' ? t('apiUrlHint', { url: win.apiUrl }) : undefined
       const limitText = win.limitSource === 'official-api' ? t('limitOfficial')
         : win.limitSource === 'manual' ? t('limitManual', { n: fmt(win.limitTokens) })
         : t('limitUnknown')
-      const limitTag = win.limitSource === 'official-api' ? h('span', { className: 'uq-tag uq-tag-api' }, t('srcOfficial'))
+      const limitTag = win.limitSource === 'official-api' ? h('span', { className: 'uq-tag uq-tag-api', title: apiTitle }, t('srcOfficial'))
         : win.limitSource === 'manual' ? h('span', { className: 'uq-tag uq-tag-manual' }, t('srcManual'))
         : h('span', { className: 'uq-tag uq-tag-warn' }, t('srcUnknown'))
       const remainingText = win.remainingRatio !== undefined ? t('remainPercent', { p: pct(win.remainingRatio) })
@@ -1071,7 +1135,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'uq-window' },
         h('div', { className: 'uq-window-head' },
           h('span', { className: 'uq-window-name' }, t(WINDOW_LABEL_KEYS[win.id])),
-          h('span', { className: 'uq-tag' }, t(KIND_TAG[win.windowKind] ?? 'unknown'))),
+          h('span', { className: 'uq-tag', title: apiTitle }, t(KIND_TAG[win.windowKind] ?? 'unknown'))),
         h('div', { className: 'uq-kv' },
           h('span', null, t('used')),
           h('span', null,
@@ -1086,7 +1150,7 @@ window.__ModuleLoader__.load({
           h('span', null, h(Countdown, { target: win.resetAt, emptyText: win.resetSource === 'none' ? t('notStarted') : t('unknown'), onExpire }))),
         h('div', { className: 'uq-kv' },
           h('span', null, t('resetAt')),
-          h('span', null, win.resetAt !== undefined ? `${fmtDateTime(win.resetAt)} (${timezone}) · ${resetSourceText}` : '—')))
+          h('span', { title: apiTitle }, win.resetAt !== undefined ? `${fmtDateTime(win.resetAt)} (${timezone}) · ${resetSourceText}` : '—')))
     }
 
     /**
@@ -1160,7 +1224,12 @@ window.__ModuleLoader__.load({
       const cards = quota.cards.map((card) => h('div', { className: 'uq-provider', key: card.id },
         h('div', { className: 'uq-provider-head' },
           h('span', { className: 'uq-provider-name' }, card.displayName),
-          card.official.status === 'ok' && !card.official.stale && h('span', { className: 'uq-tag uq-tag-api' }, t('srcOfficial')),
+          card.official.status === 'ok' && !card.official.stale && h('span', {
+            className: 'uq-tag uq-tag-api',
+            // 第十五轮：官方数据时，卡片来源标悬浮显示接口地址。
+            title: typeof card.official.url === 'string' && card.official.url !== ''
+              ? t('apiUrlHint', { url: card.official.url }) : undefined,
+          }, t('srcOfficial')),
           card.official.stale && h('span', { className: 'uq-tag uq-tag-warn' }, t('tagStale')),
           (card.official.status === 'none' || card.official.status === 'no-key') && h('span', { className: 'uq-tag' }, t('kindRolling') + ' / ' + t('kindFixed')),
           h('span', { style: { flex: 1 } }),
@@ -1230,11 +1299,14 @@ window.__ModuleLoader__.load({
 
     /** 第七轮：聚合表固定列宽（px）——table-layout: fixed + <colgroup> 逐列下发，
      *  展开/收起模型子行、内容长短变化都不再改列宽（旧实现按内容自适应会跳）；
-     *  超宽时由 .uq-table-wrap 横向滚动，长文本由既有 ellipsis/title 兜底。 */
+     *  超宽时由 .uq-table-wrap 横向滚动，长文本由既有 ellipsis/title 兜底。
+     *  第十八轮：名称列 280 → 240。内容区约 1046px，原 280 让「按对话」整表 1040px、
+     *  会话树 1064px——会话树的「结束时间」被右侧裁掉一截。收窄名称列后两张表都在
+     *  1000px 上下，留出约 45px 余量，同时两张表的列位置保持一致。 */
     const MAIN_COLUMNS = [
-      { id: 'label', key: 'colName', acc: (row) => row.label, text: true, width: 280 },
+      { id: 'label', key: 'colName', acc: (row) => row.label, text: true, width: 240 },
       { id: 'requests', key: 'colRequests', acc: (row) => row.requests, width: 84 },
-      { id: 'total', key: 'colTotal', acc: (row) => totalOf(row), width: 116 },
+      { id: 'total', key: 'colTotal', acc: (row) => totalOf(row), width: 116, hint: 'colTotalHint' },
       { id: 'cacheRead', key: 'colCache', acc: (row) => row.cacheRead, width: 116 },
       { id: 'hitRate', key: 'colHitRate', acc: (row) => hitRateOf(row) ?? -1, width: 92 },
       { id: 'output', key: 'colOutput', acc: (row) => row.output, width: 92 },
@@ -1246,8 +1318,109 @@ window.__ModuleLoader__.load({
       { id: 'firstTime', key: 'colStartTime', acc: (row) => finiteOr(row.firstTime) ?? -1, width: 130 },
       { id: 'lastTime', key: 'colEndTime', acc: (row) => finiteOr(row.lastTime) ?? -1, width: 130 },
     ]
-    /** 会话树表的固定列宽（px，列序与表头一致：名称/自身/合计/耗时/轮次/步骤/开始/结束）。 */
-    const TREE_COLUMN_WIDTHS = [280, 136, 156, 96, 68, 68, 130, 130]
+    /** 会话树表的列定义（列序与表头一致：名称/自身/合计/耗时/轮次/步骤/开始/结束）。
+     *  `hint` 存在的列在表头带一个问号，点击弹出该列的口径说明（第十四轮）。
+     *  第十八轮：整表原 1064px 超出内容区（结束时间被裁），名称列 280 → 240、
+     *  自身 136 → 128、合计 156 → 148、耗时 96 → 92、轮次/步骤 68 → 64，
+     *  合计 996px；时间列保持 130px 不动（`YYYY-MM-DD HH:mm` 刚好放得下）。 */
+    const TREE_COLUMNS = [
+      { id: 'label', key: 'colName', width: 240 },
+      { id: 'self', key: 'treeColSelf', width: 128, hint: 'treeColSelfHint' },
+      { id: 'total', key: 'treeColTotal', width: 148, hint: 'treeColTotalHint' },
+      { id: 'duration', key: 'colDuration', width: 92, hint: 'durHint' },
+      { id: 'turns', key: 'colTurns', width: 64 },
+      { id: 'steps', key: 'colSteps', width: 64 },
+      { id: 'firstTime', key: 'colStartTime', width: 130 },
+      { id: 'lastTime', key: 'colEndTime', width: 130 },
+    ]
+    /** 表头问号：点击切换该列说明的展开状态；不会触发表头排序。 */
+    function ColHintButton({ t, hintKey, open, onToggle }) {
+      return h('button', {
+        type: 'button',
+        className: 'uq-hint-btn' + (open === true ? ' uq-hint-on' : ''),
+        title: t('colHintToggle'),
+        'aria-label': t('colHintToggle'),
+        'aria-expanded': open === true,
+        onClick: (event) => { event.stopPropagation(); onToggle(hintKey) },
+        onKeyDown: (event) => event.stopPropagation(),
+      }, '?')
+    }
+    /** 列说明浮层：覆盖在表格上方（宿主 position:relative），不挤动分页条。 */
+    function ColHintPopover({ t, hintKey, onClose }) {
+      if (hintKey === null) return null
+      return h('div', { className: 'uq-col-hint', role: 'note' },
+        h('span', { className: 'uq-col-hint-text' }, t(hintKey)),
+        h('button', {
+          type: 'button', className: 'uq-link-btn uq-col-hint-close',
+          onClick: () => onClose(null),
+        }, t('colHintClose')))
+    }
+    /**
+     * 展开 / 收起箭头（第十八轮）：用内联 SVG 画的折角，展开时旋转 90°。
+     * 原来的 ▸ / ▾ 是文本字形，不同字体下粗细、基线、留白都不一致，看起来「歪、脏」；
+     * SVG 描边在任何 DPI 下都均匀，旋转还有 150ms 过渡。
+     * 无子节点的行用同尺寸的小圆点占位（保持列对齐，同时暗示「这里没有下级」）。
+     */
+    function ExpandArrow({ open, leaf }) {
+      if (leaf === true) {
+        return h('span', { className: 'uq-expand uq-expand-leaf', 'aria-hidden': true },
+          h('i', { className: 'uq-expand-dot', 'aria-hidden': true }))
+      }
+      return h('span', { className: 'uq-expand', 'aria-hidden': true },
+        h('svg', {
+          viewBox: '0 0 24 24', width: 12, height: 12, focusable: 'false',
+          className: 'uq-chevron' + (open === true ? ' uq-chevron-open' : ''),
+        }, h('path', {
+          d: 'M9 5l7 7-7 7', fill: 'none', stroke: 'currentColor',
+          strokeWidth: 3, strokeLinecap: 'round', strokeLinejoin: 'round',
+        })))
+    }
+
+    /** 聚合维度列表的分页大小（第十四轮）：六个维度与会话树都是每页 10 条。 */
+    const DIM_PAGE_SIZE = 10
+    /**
+     * 分页高度固定：某页渲染行数不足一页时补**占位行**把表格撑到满页高度，
+     * 底部分页条就不会随页内行数上下跳（末页只剩 2 行时尤其明显）。
+     * 占位行用同结构的空单元格撑行高（`\u00a0` 保证形成行盒；有「跳转」按钮的表
+     * 连按钮的占位一起给，`visibility:hidden` 只占位不可见），所以行高自动跟真实行一致，
+     * 不需要写死像素。展开子行使页内行数超过 10 行时自然不补。
+     */
+    const fillerRowsOf = ({ keyPrefix, columnCount, withButton, count }) => Array.from({ length: Math.max(0, count) }, (_, index) =>
+      h('tr', { key: keyPrefix + index, className: 'uq-row-filler', 'aria-hidden': true },
+        h('td', { className: 'uq-row-label' },
+          // 与真实行完全同构（lead 分组 + 右侧按钮占位），否则行高会略有偏差。
+          h('span', { className: 'uq-row-label-inner' },
+            h('span', { className: 'uq-row-label-lead' },
+              // 占位行只占尺寸盒，不画箭头（否则空行里会冒出一排折角）。
+              h('span', { className: 'uq-expand', 'aria-hidden': true }),
+              h('span', { className: 'uq-row-label-text' }, '\u00a0')),
+            withButton && h('span', { className: 'uq-open-btn uq-filler-btn' }, '\u00a0'))),
+        Array.from({ length: columnCount - 1 }, (_, cellIndex) => h('td', { key: cellIndex }, '\u00a0'))))
+    /** 聚合表底部分页条：首页 / 上一页 / 页码 / 下一页 / 尾页。
+     *  第十六轮：即使只有一页也照常显示（四个按钮全部禁用），保持模块高度与信息完整。 */
+    function Pager({ t, page, pageCount, total, onPage }) {
+      const atFirst = page <= 0
+      const atLast = page >= pageCount - 1
+      return h('div', { className: 'uq-pager' },
+        h('button', {
+          className: 'uq-link-btn', disabled: atFirst,
+          onClick: () => onPage(0),
+        }, t('pageFirst')),
+        h('button', {
+          className: 'uq-link-btn', disabled: atFirst,
+          onClick: () => onPage(page - 1),
+        }, t('pagePrev')),
+        h('span', { className: 'uq-note' },
+          t('pageInfo', { page: page + 1, total: pageCount }), ' · ', t('pageRows', { rows: fmt(total) })),
+        h('button', {
+          className: 'uq-link-btn', disabled: atLast,
+          onClick: () => onPage(page + 1),
+        }, t('pageNext')),
+        h('button', {
+          className: 'uq-link-btn', disabled: atLast,
+          onClick: () => onPage(pageCount - 1),
+        }, t('pageLast')))
+    }
     /** 固定列宽的表格（主表/会话树）：列宽来自 <colgroup>，内容再长也不撑列。 */
     const fixedColgroup = (columns) => h('colgroup', null,
       columns.map((column) => h('col', { key: column.id, style: { width: column.width + 'px' } })))
@@ -1271,6 +1444,17 @@ window.__ModuleLoader__.load({
         if (fallbackTimes && column.id === 'lastTime') return (row) => finiteOr(spanOfRow(row).last) ?? -1
         return column.acc
       }
+      /**
+       * 第十四轮分页：每页 DIM_PAGE_SIZE 条。切维度或换排序时回到第 1 页；
+       * 行数变少（切区间）时把页码夹回最后一页，避免停在空白页。
+       */
+      const [page, setPage] = useState(0)
+      useEffect(() => { setPage(0) }, [dim, sort.col, sort.dir])
+      /** 第十四轮：表头问号弹出的「该列口径说明」；同一时刻只开一个。 */
+      const [hintKey, setHintKey] = useState(null)
+      const toggleHint = useCallback((key) => {
+        setHintKey((prev) => (prev === key ? null : key))
+      }, [])
       const sorted = useMemo(() => {
         // 时间列只在「按对话」存在：切换维度后旧排序键可能不在当前列里，此时按默认
         // 口径（总 Token 降序）排，而不是沿用上一个维度留下的方向。
@@ -1285,6 +1469,9 @@ window.__ModuleLoader__.load({
           return dir * order
         })
       }, [rows, sort, dim, fallbackTimes, sessionStats])
+      const pageCount = Math.max(1, Math.ceil(sorted.length / DIM_PAGE_SIZE))
+      const current = Math.min(page, pageCount - 1)
+      const pageRows = sorted.slice(current * DIM_PAGE_SIZE, current * DIM_PAGE_SIZE + DIM_PAGE_SIZE)
       const clickHeader = (id) => {
         setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: id === 'label' ? 1 : -1 })
       }
@@ -1296,10 +1483,14 @@ window.__ModuleLoader__.load({
           'aria-sort': sort.col === column.id ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined,
         }, t(column.key),
           marked && h('span', { className: 'uq-time-mark', title: t('timeFallbackNote') }, t('timeFallbackMark')),
-          sort.col === column.id ? (sort.dir === 1 ? ' ▲' : ' ▼') : '')
+          sort.col === column.id ? (sort.dir === 1 ? ' ▲' : ' ▼') : '',
+          // 第十四轮：带 hint 的列在表头挂问号，点击弹出该列口径说明。
+          column.hint !== undefined && h(ColHintButton, {
+            t, hintKey: column.hint, open: hintKey === column.hint, onToggle: toggleHint,
+          }))
       })
       const bodyRows = []
-      for (const row of sorted) {
+      for (const row of pageRows) {
         const isOpen = expanded.has(row.key)
         const total = totalOf(row)
         const rate = hitRateOf(row)
@@ -1308,9 +1499,11 @@ window.__ModuleLoader__.load({
         const label = dim === 'provider' ? providerLabelOf(t, row.label) : row.label
         bodyRows.push(h('tr', { key: row.key, className: 'uq-row', onClick: () => toggleExpand(row.key), 'aria-expanded': isOpen },
           h('td', { className: 'uq-row-label', title: label },
-            h('span', { className: 'uq-expand' }, isOpen ? '▾' : '▸'),
-            h('span', { className: 'uq-row-label-text' }, label),
-            dim === 'session' && h(OpenSessionButton, { t, targetId: row.key, sessionNav })),
+            h('span', { className: 'uq-row-label-inner' },
+              h('span', { className: 'uq-row-label-lead' },
+                h(ExpandArrow, { open: isOpen }),
+                h('span', { className: 'uq-row-label-text' }, label)),
+              dim === 'session' && h(OpenSessionButton, { t, targetId: row.key, sessionNav }))),
           h('td', null, fmt(row.requests)),
           h('td', { title: fmtExact(total) }, h('b', null, fmtTokensCompact(total))),
           h('td', { title: fmtExact(row.cacheRead) }, fmtTokensCompact(row.cacheRead)),
@@ -1329,11 +1522,14 @@ window.__ModuleLoader__.load({
             const share = total > 0 ? modelTotal / total : undefined
             bodyRows.push(h('tr', { key: row.key + ':' + model.key, className: 'uq-sub-row' },
               h('td', { className: 'uq-row-label uq-sub-label', title: model.label },
-                h('span', { className: 'uq-expand' }, '·'),
-                h('span', { className: 'uq-row-label-text' }, model.label)),
+                h('span', { className: 'uq-row-label-inner' },
+                  h('span', { className: 'uq-row-label-lead' },
+                    h(ExpandArrow, { leaf: true }),
+                    h('span', { className: 'uq-row-label-text' }, model.label)))),
               h('td', null, fmt(model.requests)),
-              h('td', { title: fmtExact(modelTotal) + ' · ' + t('colShare') + ': ' + pct(share) },
-                h('b', null, fmtTokensCompact(modelTotal)), share === undefined ? '' : ' · ' + pct(share)),
+              // 第十四轮：占比不再画在行内（会与父行数字挤在一起），只留在悬浮提示里。
+              h('td', { title: fmtExact(modelTotal) + (share === undefined ? '' : ' · ' + t('colShare') + ': ' + pct(share)) },
+                h('b', null, fmtTokensCompact(modelTotal))),
               h('td', { title: fmtExact(model.cacheRead) }, fmtTokensCompact(model.cacheRead)),
               h('td', { style: { color: rateColor(modelRate) } }, pct(modelRate)),
               h('td', { title: fmtExact(model.output) }, fmtTokensCompact(model.output)),
@@ -1342,28 +1538,32 @@ window.__ModuleLoader__.load({
           }
         }
       }
-      return h('div', null,
+      return h('div', { className: 'uq-table-host' },
+        h(ColHintPopover, { t, hintKey, onClose: setHintKey }),
         h('div', { className: 'uq-table-wrap' },
           h('table', { className: 'uq-table uq-table-fixed' },
             fixedColgroup(columns),
             h('thead', null, h('tr', null, headerCells)),
-            h('tbody', null, bodyRows))),
+            h('tbody', null,
+              bodyRows,
+              // 不足一页时补占位行，让分页条停在固定高度（见 fillerRowsOf）。
+              fillerRowsOf({
+                keyPrefix: 'filler:',
+                columnCount: columns.length,
+                withButton: dim === 'session',
+                // 第十六轮：不足一页也补满——单页数据同样保持一页高度。
+                count: DIM_PAGE_SIZE - bodyRows.length,
+              })))),
+        h(Pager, { t, page: current, pageCount, total: sorted.length, onPage: setPage }),
         fallbackTimes && h('p', { className: 'uq-note uq-time-fallback' }, t('timeFallbackNote')))
     }
 
     /**
-     * 最近请求明细（第十轮）：条数档位 10/15/20/50/100/全量。
-     * 有限档位直接切快照里的 recent（Host 每次快照按当前档位带回，见 rlimit）；
-     * 「全量」走按需路由且**不自动刷新**——整段区间实测可达 6k+ 行（约 1.3 MB），
-     * 塞进常规快照请求既费带宽也会卡主线程，所以只在切换档位/切区间时拉一次，
-     * 并分批渲染（RECENT_PAGE 行一批）。
+     * 最近请求明细（第十三轮）：撤掉条数快捷档位，改为「默认 10 条 + 底部再展示 N 条」。     * 每点一次向 Host 追加 N 条（`/recent?rlimit=<已显示+N>`，只回最新的若干行），
+     * 所以放大到几千行也不会一次拖整段区间；N 由底部输入框自定义并持久化。
+     * 顶部保留「重新拉取」（按当前已显示条数重新请求）。
      */
-    function RecentTable({ t, recent, total, limit, onLimitChange, onRefreshAll, allLoading, allError }) {
-      const isAll = limit === 'all'
-      const [shown, setShown] = useState(RECENT_PAGE)
-      useEffect(() => { setShown(RECENT_PAGE) }, [limit])
-      const all = isAll ? recent : recent.slice(0, limit)
-      const rows = isAll ? all.slice(0, shown) : all
+    function RecentTable({ t, rows, total, shown, step, stepText, onStepText, onStepCommit, onShowMore, onRefresh, loading, error }) {
       const headerLabels = [t('colTime'), t('colKind'), t('colProvider'), t('colModel'), t('colSession'), t('colNew'), t('colCache'), t('colOutput'), t('colTotal'), t('colHitRate')]
       const bodyRows = rows.map((row, index) => {
         const rate = hitRateOf(row)
@@ -1380,28 +1580,40 @@ window.__ModuleLoader__.load({
           h('td', { title: fmtExact(totalOf(row)) }, fmtTokensCompact(totalOf(row))),
           h('td', { style: { color: rateColor(rate) } }, pct(rate)))
       })
+      const exhausted = total > 0 && shown >= total
       return h('div', null,
         h('div', { className: 'uq-recent-bar' },
-          h('span', { className: 'uq-note' }, t('recentLimitLabel')),
-          RECENT_LIMITS.map((value) => h('button', {
-            key: String(value),
-            className: 'uq-tab' + (limit === value ? ' uq-tab-active' : ''),
-            'aria-pressed': limit === value,
-            onClick: () => onLimitChange(value),
-          }, value === 'all' ? t('recentAll') : String(value))),
-          isAll && h('button', { className: 'uq-link-btn', onClick: onRefreshAll, disabled: allLoading }, t('recentRefresh')),
-          isAll && allLoading && h('span', { className: 'uq-note uq-muted' }, t('quotaRefreshing')),
-          allError !== '' && h('span', { className: 'uq-error-text' }, allError)),
-        isAll && h('p', { className: 'uq-note uq-muted' },
-          t('recentAllNote', { shown: fmt(rows.length), total: fmt(total) })),
+          h('button', { className: 'uq-link-btn', onClick: onRefresh, disabled: loading }, t('recentRefresh')),
+          loading && h('span', { className: 'uq-note uq-muted' }, t('quotaRefreshing')),
+          error !== '' && h('span', { className: 'uq-error-text' }, error),
+          h('span', { className: 'uq-note uq-muted' }, t('recentShown', { shown: fmt(rows.length), total: fmt(total) }))),
         rows.length === 0
           ? h('p', { className: 'uq-note' }, t('empty'))
           : h('table', { className: 'uq-table' },
             h('thead', null, h('tr', null, headerLabels.map((label, index) => h('th', { key: index }, label)))),
             h('tbody', null, bodyRows)),
-        isAll && all.length > rows.length && h('div', { className: 'uq-editor-actions' },
-          h('button', { className: 'uq-btn', onClick: () => setShown((count) => count + RECENT_PAGE) },
-            t('recentMore', { n: fmt(Math.min(RECENT_PAGE, all.length - rows.length)) }))))
+        // 底部：再展示 N 条 + 自定义每次增加多少条
+        h('div', { className: 'uq-recent-more' },
+          h('button', {
+            className: 'uq-btn',
+            disabled: loading || exhausted,
+            onClick: onShowMore,
+          }, t('recentShowMore', { n: fmt(step) })),
+          h('span', { className: 'uq-note' }, t('recentStepLabel')),
+          h('input', {
+            className: 'uq-recent-step',
+            type: 'number',
+            min: 1,
+            max: RECENT_STEP_MAX,
+            step: 1,
+            value: stepText,
+            'aria-label': t('recentStepLabel'),
+            onChange: (event) => onStepText(event.target.value),
+            onBlur: onStepCommit,
+            onKeyDown: (event) => { if (event.key === 'Enter') onStepCommit() },
+          }),
+          h('span', { className: 'uq-note' }, t('recentStepUnit')),
+          exhausted && h('span', { className: 'uq-note uq-muted' }, t('recentAllShown'))))
     }
 
     // -----------------------------------------------------------------------
@@ -1608,7 +1820,7 @@ window.__ModuleLoader__.load({
      *  图例可点显隐（与折线图共用 hidden 状态），tooltip 列当日合计与各模型明细；
      *  当日没有模型明细时退化为单色整柱。日组过密时加宽画布横轴滚动（RB-f1），
      *  坐标轴与空态规则不变。 */
-    function BarChartSvg({ t, days, hidden, onToggleModel, label }) {
+    function BarChartSvg({ t, days, hidden, onToggleModel, onSoloModel, label }) {
       const tipCtl = useChartTip()
       const data = days
       if (data.length === 0) return chartEmpty(t)
@@ -1708,6 +1920,8 @@ window.__ModuleLoader__.load({
           title: t('legendToggleHint') + ': ' + model,
           'aria-pressed': !hiddenSet.has(model),
           onClick: () => onToggleModel(model),
+          // 双击 = 只看这一个模型；已只看它时再双击恢复全部。
+          onDoubleClick: () => { if (typeof onSoloModel === 'function') onSoloModel(model, models) },
         },
           h('i', { className: 'uq-legend-swatch', style: { background: colors.get(model) } }),
           h('span', { className: 'uq-legend-text' }, model))))
@@ -1729,7 +1943,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 折线图：dimensions.day[].models，一线一模型；图例点击显隐（≥2 模型才显示）。 */
-    function LineChartSvg({ t, days, hidden, onToggleModel, label }) {
+    function LineChartSvg({ t, days, hidden, onToggleModel, onSoloModel, label }) {
       const tipCtl = useChartTip()
       const data = days
       if (data.length === 0) return chartEmpty(t)
@@ -1783,6 +1997,8 @@ window.__ModuleLoader__.load({
             key: model,
             className: 'uq-legend-item' + (hidden.has(model) ? ' uq-legend-off' : ''),
             title: model, onClick: () => onToggleModel(model),
+            // 双击 = 只看这一个模型；已只看它时再双击恢复全部。
+            onDoubleClick: () => { if (typeof onSoloModel === 'function') onSoloModel(model, models) },
             'aria-pressed': !hidden.has(model),
           },
             h('i', { className: 'uq-legend-swatch', style: { background: catColor(mi) } }),
@@ -2651,7 +2867,7 @@ window.__ModuleLoader__.load({
     /** 图表区模块：页签切换三种手写 SVG 图表，数据与聚合表同源（契约 §2.2）；
      * 第五轮柱状图按当日模型占比堆叠（图例与折线图共用 hidden 状态），
      * 热力图区块常驻页签之下，范围由 heat（独立的 heat 选择）决定。 */
-    function ChartsPanel({ t, snap, chart, setChart, pieDim, setPieDim, drill, setDrill, hidden, onToggleModel, heat, onPickDay, heatCache, heatGrain, onGrainChange, onPickWeek }) {
+    function ChartsPanel({ t, snap, chart, setChart, pieDim, setPieDim, drill, setDrill, hidden, onToggleModel, onSoloModel, heat, onPickDay, heatCache, heatGrain, onGrainChange, onPickWeek }) {
       const days = useMemo(
         () => [...(snap.dimensions?.day ?? [])].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
         [snap],
@@ -2671,8 +2887,8 @@ window.__ModuleLoader__.load({
             onClick: () => setChart(tab.id),
           }, t(tab.key)))),
         chart === 'pie' && seg(PIE_DIMS, pieDim, (id) => { setPieDim(id); setDrill(null) }),
-        chart === 'bar' && h(BarChartSvg, { t, days, hidden, onToggleModel, label: t('moduleCharts') + ' · ' + t('chartBar') }),
-        chart === 'line' && h(LineChartSvg, { t, days, hidden, onToggleModel, label: t('moduleCharts') + ' · ' + t('chartLine') }),
+        chart === 'bar' && h(BarChartSvg, { t, days, hidden, onToggleModel, onSoloModel, label: t('moduleCharts') + ' · ' + t('chartBar') }),
+        chart === 'line' && h(LineChartSvg, { t, days, hidden, onToggleModel, onSoloModel, label: t('moduleCharts') + ' · ' + t('chartLine') }),
         chart === 'pie' && h(PieChartSvg, {
           t, rows: pieRows, drill, canDrill: drill === null, onDrill: setDrill,
           label: t('moduleCharts') + ' · ' + t('chartPie'),
@@ -2772,7 +2988,7 @@ window.__ModuleLoader__.load({
     /** 递归渲染会话树行：父行 = ▸/▾ + 标题 + 自身消耗 + 合计（含 N 子对话）+ 三项统计
      *  + 两列首末时间（第四轮）；第五轮加会话跳转控件，并在 Host 未提供区间时间时
      *  把两列时间降级为 sessions[].stats 的终身首末事件戳（表头 † + 表下说明）。 */
-    function treeRowElements({ t, node, depth, parentTotal, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes }) {
+    function treeRowElements({ t, node, depth, parentTotal, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes, sortNodes }) {
       if (node === null || typeof node !== 'object') return []
       const key = typeof node.sessionId === 'string' && node.sessionId !== '' ? node.sessionId : String(node.title ?? 'node') + ':' + depth
       if (visited.has(key)) return []
@@ -2795,25 +3011,31 @@ window.__ModuleLoader__.load({
       },
         // 第六轮：子行不再回挂父对话名（只保留缩进/层级视觉），title 也只留自身标题。
         h('td', { className: 'uq-row-label', title },
-          h('span', { className: 'uq-expand', style: { paddingLeft: depth * 16 + 'px' } }, children.length > 0 ? (open ? '▾' : '▸') : '·'),
-          h('span', { className: 'uq-row-label-text' }, title),
-          h(OpenSessionButton, { t, targetId: node.sessionId, sessionNav })),
-        h('td', { title: fmtExact(selfTok) },
-          fmtTokensCompact(selfTok),
-          depth > 0 && parentTotal > 0 && h('span', { className: 'uq-dim' }, ' (' + pct(selfTok / parentTotal, 0) + ')')),
-        h('td', { title: fmtExact(totalTok) },
-          h('b', null, fmtTokensCompact(totalTok)),
-          children.length > 0 && h('span', { className: 'uq-dim' }, ' ' + t('treeChildren', { n: children.length }))),
+          h('span', { className: 'uq-row-label-inner' },
+            h('span', { className: 'uq-row-label-lead', style: { paddingLeft: depth * 16 + 'px' } },
+              h(ExpandArrow, { open, leaf: children.length === 0 }),
+              h('span', { className: 'uq-row-label-text' }, title)),
+            h(OpenSessionButton, { t, targetId: node.sessionId, sessionNav }))),
+        // 第十四轮：自身占比与子对话数不再画在行内，只在悬浮提示里说明。
+        h('td', {
+          title: fmtExact(selfTok) + (depth > 0 && parentTotal > 0
+            ? ' · ' + t('colShare') + ': ' + pct(selfTok / parentTotal, 0) : ''),
+        }, fmtTokensCompact(selfTok)),
+        h('td', {
+          title: fmtExact(totalTok) + (children.length > 0 ? ' · ' + t('treeChildren', { n: children.length }) : ''),
+        }, h('b', null, fmtTokensCompact(totalTok))),
         h('td', { title: t('durHint') }, fmtNodeDuration(t, stats)),
         h('td', null, stats !== undefined && Number.isFinite(stats.turns) ? fmt(stats.turns) : '—'),
         h('td', null, stats !== undefined && Number.isFinite(stats.steps) ? fmt(stats.steps) : '—'),
         h('td', null, fmtDayMinute(span.first)),
         h('td', null, fmtDayMinute(span.last))))
       if (open && children.length > 0) {
-        for (const child of children) {
+        // 第十六轮：子对话与根节点用同一排序列（sortNodes 缺省时退化为原顺序）。
+        const orderedChildren = typeof sortNodes === 'function' ? sortNodes(children) : children
+        for (const child of orderedChildren) {
           rows.push(...treeRowElements({
             t, node: child, depth: depth + 1, parentTotal: totalTok,
-            expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes,
+            expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes, sortNodes,
           }))
         }
         const acc = sumTreeStats(node, { turns: 0, steps: 0, durationMs: 0, hasTurns: false, hasSteps: false, hasDuration: false, approx: false }, new Set(), statsOfNode)
@@ -2824,8 +3046,11 @@ window.__ModuleLoader__.load({
           ? lifetimeSpanOfTree(node, statsOfNode)
           : { first: finiteOr(totalBucket.firstTime), last: finiteOr(totalBucket.lastTime) }
         rows.push(h('tr', { key: key + ':subtotal', className: 'uq-subtotal' },
-          h('td', { className: 'uq-row-label', style: { paddingLeft: (depth + 1) * 16 + 'px' } },
-            t('treeSubtreeTotal'), h('span', { className: 'uq-dim' }, t('parenOpen') + t('treeInclWait') + t('parenClose'))),
+          // 第十四轮：「（含子对话）」不再画在行内，改为该单元格的悬浮提示。
+          h('td', { className: 'uq-row-label', title: t('treeSubtreeTotal') + t('parenOpen') + t('treeInclWait') + t('parenClose') },
+            h('span', { className: 'uq-row-label-inner' },
+              h('span', { className: 'uq-row-label-lead', style: { paddingLeft: (depth + 1) * 16 + 'px' } },
+                h('span', null, t('treeSubtreeTotal'))))),
           h('td', null, '—'),
           h('td', { title: fmtExact(totalTok) }, h('b', null, fmtTokensCompact(totalTok))),
           h('td', { title: t('durHint') }, acc.hasDuration ? (acc.approx ? '≈' : '') + fmtDuration(t, acc.durationMs) : '—'),
@@ -2846,7 +3071,6 @@ window.__ModuleLoader__.load({
     function SessionTreePanel({ t, snap, expanded, toggleExpand, sessionNav }) {
       const roots = snap.sessionTree
       if (!Array.isArray(roots) || roots.length === 0) return h('p', { className: 'uq-note' }, t('treeEmpty'))
-      const sorted = [...roots].sort((a, b) => totalOf(b.total ?? b.self ?? {}) - totalOf(a.total ?? a.self ?? {}))
       // 统计 join：节点自带 stats 优先，否则按 sessionId 查快照 sessions[]（契约 §7.2）。
       // 口径（t6-RB-4 已定稿）：sessions[].stats 全部为终身口径——steps 由全量 lines 派生，
       // 与 turns/toolCalls 一致，不随时间区间收窄（见 docs/spec/requirements.md §6.2/§7.2）。
@@ -2855,26 +3079,81 @@ window.__ModuleLoader__.load({
       // 时间列降级检测（第五轮）：整棵树（任何节点的 self/total）都没有区间时间 →
       // Host 未提供区间口径，改显 sessions[].stats 的终身首末事件时间。
       const fallbackTimes = !treeHasRangeSpan(roots)
+      /**
+       * 第十六轮：会话树支持表头排序（默认合计降序，与原行为一致）。
+       * 排序作用于**每一层兄弟节点**——根按列排序，展开后的子对话也按同一列排序，
+       * 这样深层结构不会出现「父按金额排、子还按原顺序」的错乱感。
+       */
+      const [sort, setSort] = useState({ col: 'total', dir: -1 })
+      const spanForSort = (node) => (fallbackTimes
+        ? { first: finiteOr(statsOfNode(node)?.firstEventAt), last: finiteOr(statsOfNode(node)?.lastEventAt) }
+        : spanOfNode(node))
+      const sortValueOf = (node) => {
+        const stats = statsOfNode(node)
+        switch (sort.col) {
+          case 'label': return String(node.title ?? node.sessionId ?? '')
+          case 'self': return totalOf(node.self ?? {})
+          case 'duration': return finiteOr(stats?.durationMs) ?? -1
+          case 'turns': return finiteOr(stats?.turns) ?? -1
+          case 'steps': return finiteOr(stats?.steps) ?? -1
+          case 'firstTime': return finiteOr(spanForSort(node).first) ?? -1
+          case 'lastTime': return finiteOr(spanForSort(node).last) ?? -1
+          default: return node.total !== undefined && node.total !== null ? totalOf(node.total) : totalOf(node.self ?? {})
+        }
+      }
+      const sortNodes = useCallback((list) => [...list].sort((left, right) => {
+        const a = sortValueOf(left)
+        const b = sortValueOf(right)
+        const order = typeof a === 'string' ? a.localeCompare(b) : a - b
+        return sort.dir * order
+      }), [sort.col, sort.dir, fallbackTimes])
+      const sorted = sortNodes(roots)
+      const clickHeader = (id) => {
+        setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: id === 'label' ? 1 : -1 })
+        setPage(0)
+      }
       const visited = new Set()
       const bodyRows = []
-      for (const node of sorted) {
-        bodyRows.push(...treeRowElements({ t, node, depth: 0, parentTotal: 0, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes }))
+      // 第十四轮分页：按「根会话」分页，每页 DIM_PAGE_SIZE 个根节点（子对话跟着父行走）。
+      const [page, setPage] = useState(0)
+      const pageCount = Math.max(1, Math.ceil(sorted.length / DIM_PAGE_SIZE))
+      const current = Math.min(page, pageCount - 1)
+      for (const node of sorted.slice(current * DIM_PAGE_SIZE, current * DIM_PAGE_SIZE + DIM_PAGE_SIZE)) {
+        bodyRows.push(...treeRowElements({ t, node, depth: 0, parentTotal: 0, expanded, toggleExpand, visited, statsOfNode, sessionNav, fallbackTimes, sortNodes }))
       }
       const timeMark = fallbackTimes && h('span', { className: 'uq-time-mark', title: t('timeFallbackNote') }, t('timeFallbackMark'))
-      return h('div', null,
+      /** 第十四轮：表头问号弹出的「该列口径说明」。 */
+      const [hintKey, setHintKey] = useState(null)
+      const toggleHint = useCallback((key) => {
+        setHintKey((prev) => (prev === key ? null : key))
+      }, [])
+      return h('div', { className: 'uq-table-host' },
+        h(ColHintPopover, { t, hintKey, onClose: setHintKey }),
         h('div', { className: 'uq-table-wrap' },
           h('table', { className: 'uq-table uq-table-fixed' },
-            h('colgroup', null, TREE_COLUMN_WIDTHS.map((width, index) => h('col', { key: index, style: { width: width + 'px' } }))),
-            h('thead', null, h('tr', null,
-              h('th', null, t('colName')),
-              h('th', null, t('treeColSelf')),
-              h('th', null, t('treeColTotal')),
-              h('th', { title: t('durHint') }, t('colDuration')),
-              h('th', null, t('colTurns')),
-              h('th', null, t('colSteps')),
-              h('th', null, t('colStartTime'), timeMark),
-              h('th', null, t('colEndTime'), timeMark))),
-            h('tbody', null, bodyRows))),
+            h('colgroup', null, TREE_COLUMNS.map((column) => h('col', { key: column.id, style: { width: column.width + 'px' } }))),
+            h('thead', null, h('tr', null, TREE_COLUMNS.map((column) => h('th', {
+              key: column.id,
+              onClick: () => clickHeader(column.id),
+              'aria-sort': sort.col === column.id ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined,
+            },
+              t(column.key),
+              (column.id === 'firstTime' || column.id === 'lastTime') && timeMark,
+              sort.col === column.id ? (sort.dir === 1 ? ' ▲' : ' ▼') : '',
+              // 第十四轮：带 hint 的列在表头挂问号，点击弹出该列口径说明（不触发排序）。
+              column.hint !== undefined && h(ColHintButton, {
+                t, hintKey: column.hint, open: hintKey === column.hint, onToggle: toggleHint,
+              }))))),
+            h('tbody', null,
+              bodyRows,
+              fillerRowsOf({
+                keyPrefix: 'tree-filler:',
+                columnCount: TREE_COLUMNS.length,
+                withButton: true,
+                // 第十六轮：不足一页也补满。
+                count: DIM_PAGE_SIZE - bodyRows.length,
+              })))),
+        h(Pager, { t, page: current, pageCount, total: sorted.length, onPage: setPage }),
         fallbackTimes && h('p', { className: 'uq-note uq-time-fallback' }, t('timeFallbackNote')))
     }
 
@@ -3192,29 +3471,52 @@ window.__ModuleLoader__.load({
         })
       }, [cfg, saveProvider])
 
-      /** 第十轮：最近请求明细的条数档位；'all' 走按需路由，不进常规快照请求。 */
-      const [recentLimit, setRecentLimit] = useState(readRecentLimit)
-      const [recentAll, setRecentAll] = useState(null)
-      const [recentAllLoading, setRecentAllLoading] = useState(false)
-      const [recentAllError, setRecentAllError] = useState('')
-      const changeRecentLimit = useCallback((value) => {
-        lsWrite(LS_RECENT_LIMIT, value)
-        setRecentLimit(value)
-      }, [])
-      const fetchAllRecent = useCallback(() => {
-        setRecentAllLoading(true)
-        setRecentAllError('')
-        loadRecent(rangeRef.current)
-          .then((data) => setRecentAll(data))
-          .catch((error) => setRecentAllError(String(error?.message ?? error)))
-          .finally(() => setRecentAllLoading(false))
+      /**
+       * 第十三轮：最近请求明细改为「默认 10 条 + 底部再展示 N 条」。
+       * 行数据统一走 /recent?rlimit=<已显示条数>（只回最新若干行），快照里不再携带；
+       * N 由底部输入框自定义（默认 10，持久化），输入非法时保留上一次的有效值。
+       */
+      const [recentRows, setRecentRows] = useState([])
+      const [recentTotal, setRecentTotal] = useState(0)
+      const [recentShown, setRecentShown] = useState(RECENT_DEFAULT_SHOWN)
+      const [recentLoading, setRecentLoading] = useState(false)
+      const [recentError, setRecentError] = useState('')
+      const [recentStep, setRecentStep] = useState(readRecentStep)
+      const [recentStepText, setRecentStepText] = useState(() => String(readRecentStep()))
+      /** 供 rangeKey effect 读取最新已显示条数（不把函数/数字混进依赖里）。 */
+      const recentShownRef = useRef(RECENT_DEFAULT_SHOWN)
+      const fetchRecent = useCallback((limit) => {
+        const count = Math.max(1, limit)
+        recentShownRef.current = count
+        setRecentLoading(true)
+        setRecentError('')
+        loadRecent(rangeRef.current, count)
+          .then((data) => {
+            setRecentRows(Array.isArray(data?.rows) ? data.rows : [])
+            setRecentTotal(Number.isFinite(data?.total) ? data.total : 0)
+            setRecentShown(count)
+          })
+          .catch((error) => setRecentError(String(error?.message ?? error)))
+          .finally(() => setRecentLoading(false))
       }, [loadRecent])
+      /** 提交底部输入框：非法/空值回落上一次的有效值，并持久化。 */
+      const commitRecentStep = useCallback(() => {
+        const parsed = Number.parseInt(recentStepText, 10)
+        const next = Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, RECENT_STEP_MAX) : recentStep
+        setRecentStep(next)
+        setRecentStepText(String(next))
+        lsWrite(LS_RECENT_STEP, next)
+      }, [recentStepText, recentStep])
+      const showMoreRecent = useCallback(() => {
+        fetchRecent(recentShownRef.current + recentStep)
+      }, [fetchRecent, recentStep])
 
       useEffect(() => {
         let alive = true
         const tick = async () => {
           try {
-            const snapshot = await loadSnapshot(rangeRef.current, heatRangeRef.current, RECENT_SNAPSHOT_ASK)
+            // 最近明细已改走 /recent，快照里只要 1 行占位即可（省下 ~21 KB/次）。
+            const snapshot = await loadSnapshot(rangeRef.current, heatRangeRef.current, 1)
             if (alive) {
               // 先并入日级缓存再落地快照：HeatmapSvg 同一次渲染就能看到新覆盖。
               heatCacheMerge(heatCacheRef.current, snapshot?.heatmap, snapshot?.heatmapWindow)
@@ -3393,6 +3695,18 @@ window.__ModuleLoader__.load({
           return next
         })
       }, [])
+      /**
+       * 双击图例 = 只看这一个模型（其余全部隐藏）；已经处于「只看它」时再双击则恢复全部。
+       * 单击仍是逐个显示/隐藏，两者互不影响：双击会先触发两次单击（净效果回到原样），
+       * 随后再置为「只看它」，React 18 会把同一事件里的更新合并渲染，不会闪。
+       */
+      const soloHiddenModel = useCallback((model, allModels) => {
+        setHiddenModels((prev) => {
+          const others = (Array.isArray(allModels) ? allModels : []).filter((entry) => entry !== model)
+          const isSolo = !prev.has(model) && prev.size === others.length && others.every((entry) => prev.has(entry))
+          return isSolo ? new Set() : new Set(others)
+        })
+      }, [])
 
       /** 功能 4：会话树行展开状态（前端内存 state，不持久化，契约 §4.3）。 */
       const [treeExpanded, setTreeExpanded] = useState(() => new Set())
@@ -3423,11 +3737,10 @@ window.__ModuleLoader__.load({
         void tickRef.current()
       }, [heatKey])
 
-      /** 全量视图：切到该档位、或时间区间变化时按需拉一次（不跟随常规刷新）。 */
+      /** 最近明细：首次挂载与时间区间变化时，按当前已显示条数重拉一次。 */
       useEffect(() => {
-        if (recentLimit !== 'all') return
-        fetchAllRecent()
-      }, [recentLimit, fetchAllRecent, rangeKey])
+        void fetchRecent(recentShownRef.current)
+      }, [fetchRecent, rangeKey])
 
       const handleDragStart = useCallback((event, id) => {
         event.stopPropagation()
@@ -3556,11 +3869,16 @@ window.__ModuleLoader__.load({
         }),
         charts: h(ChartsPanel, {
           t, snap, chart, setChart,
-          pieDim, setPieDim, drill, setDrill, hidden: hiddenModels, onToggleModel: toggleHiddenModel,
+          pieDim, setPieDim, drill, setDrill, hidden: hiddenModels, onToggleModel: toggleHiddenModel, onSoloModel: soloHiddenModel,
           heat: heatCtl, onPickDay: selectHeatDay, heatCache: heatCacheRef.current,
           heatGrain, onGrainChange: changeHeatGrain, onPickWeek: selectHeatWeek,
         }),
         dimensions: h('div', null,
+          // 第十七轮：这条用法提示从表格上方挪到「筛选条件」（维度切换）上方，
+          // 并给会话树用对应措辞（它展开的是子对话，不是模型明细）。
+          h('p', { className: 'uq-note uq-dim-hint' },
+            dim === 'tree' ? t('expandHintTree') : t('expandHint'),
+            dim !== 'tree' && hasOther ? ' ' + t('otherProviderHint') : ''),
           h('div', { className: 'uq-tabs' },
             DIM_TABS.map((tab) => h('button', {
               key: tab.id,
@@ -3569,20 +3887,22 @@ window.__ModuleLoader__.load({
             }, t(tab.key)))),
           dim === 'tree'
             ? h(SessionTreePanel, { t, snap, expanded: treeExpanded, toggleExpand: toggleTreeExpand, sessionNav })
-            : h('div', null,
-              h('p', { className: 'uq-note' }, t('expandHint'), hasOther ? ' ' + t('otherProviderHint') : ''),
-              rows.length === 0
-                ? h('p', { className: 'uq-note' }, t('empty'))
-                : h(DimTable, { t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand }))),
+            : rows.length === 0
+              ? h('p', { className: 'uq-note' }, t('empty'))
+              : h(DimTable, { t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand })),
         recent: h(RecentTable, {
           t,
-          recent: recentLimit === 'all' ? (recentAll?.rows ?? []) : (snap.recent ?? []),
-          total: recentLimit === 'all' ? (recentAll?.total ?? 0) : (snap.counts?.lines ?? 0),
-          limit: recentLimit,
-          onLimitChange: changeRecentLimit,
-          onRefreshAll: fetchAllRecent,
-          allLoading: recentAllLoading,
-          allError: recentAllError,
+          rows: recentRows,
+          total: recentTotal,
+          shown: recentShown,
+          step: recentStep,
+          stepText: recentStepText,
+          onStepText: setRecentStepText,
+          onStepCommit: commitRecentStep,
+          onShowMore: showMoreRecent,
+          onRefresh: () => fetchRecent(recentShownRef.current),
+          loading: recentLoading,
+          error: recentError,
         }),
       }
 
@@ -3650,6 +3970,12 @@ window.__ModuleLoader__.load({
               sub: t('subIn', { in_: fmtTokensCompact(rangeBucket.input) }) + ' · ' + t('subOut', { out: fmtTokensCompact(rangeBucket.output) }),
               subTitle: t('subIn', { in_: fmtExact(rangeBucket.input) }) + ' · ' + t('subOut', { out: fmtExact(rangeBucket.output) }),
             }),
+            // 第十四轮：缓存命中数（绝对量）。未选区间时与第 1、2 张卡一样是今日口径。
+            h(KpiCard, {
+              label: t('kpiCacheHit'),
+              value: fmtTokensCompact(rangeBucket.cacheRead),
+              valueTitle: fmtExact(rangeBucket.cacheRead),
+            }),
             h(KpiCard, {
               label: t('kpiTotal'), value: fmtTokensCompact(totalOf(snap.kpi.total)),
               valueTitle: fmtExact(totalOf(snap.kpi.total)),
@@ -3659,6 +3985,12 @@ window.__ModuleLoader__.load({
               label: t('kpiTotalHit'), value: pct(totalRate), valueStyle: { color: rateColor(totalRate) },
               sub: t('subCache', { cache: fmtTokensCompact(snap.kpi.total.cacheRead) }) + ' · ' + t('subIn', { in_: fmtTokensCompact(snap.kpi.total.input) }),
               subTitle: t('subCache', { cache: fmtExact(snap.kpi.total.cacheRead) }) + ' · ' + t('subIn', { in_: fmtExact(snap.kpi.total.input) }),
+            }),
+            // 第十四轮：累计缓存命中数（绝对量，终身口径）。
+            h(KpiCard, {
+              label: t('kpiCacheHitTotal'),
+              value: fmtTokensCompact(snap.kpi.total.cacheRead),
+              valueTitle: fmtExact(snap.kpi.total.cacheRead),
             }),
             // 第十轮：区间内单日峰值用量取代原「上下文占用」卡。
             h(KpiCard, {
@@ -3752,13 +4084,14 @@ window.__ModuleLoader__.load({
           if (!response.ok) throw new Error('HTTP ' + response.status)
           return response.json()
         }
-        /** 「全量」明细：按需拉一次整段区间，成功返回 { rows, total }。 */
-        const loadRecent = async (range) => {
+        /** 最近明细：按已显示条数取最新 N 行（`/recent?rlimit=N`）。 */
+        const loadRecent = async (range, limit) => {
           const params = new URLSearchParams()
           if (range !== null && range !== undefined) {
             if (range.from !== undefined) params.set('from', String(range.from))
             if (range.to !== undefined) params.set('to', String(range.to))
           }
+          if (Number.isSafeInteger(limit) && limit > 0) params.set('rlimit', String(limit))
           const qs = params.toString()
           const url = qs === '' ? RECENT_URL : RECENT_URL + '?' + qs
           const response = await fetch(url, { cache: 'no-store' })

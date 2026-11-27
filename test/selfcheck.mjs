@@ -470,11 +470,6 @@ check('client DEF-11: reset-at input accepts seconds (step=1, seconds in value)'
   clientSrc.includes("type: 'datetime-local', step: 1") && /function toLocalInput[\s\S]*?pad2\(d\.getSeconds\(\)\)/.test(clientSrc))
 check('client DEF-12: fmtDateTime carries the year',
   /const fmtDateTime[\s\S]*?getFullYear\(\)/.test(clientSrc))
-check('client t11: the recent-rows selector never needs a refetch (snapshot always asks for the largest preset)',
-  clientSrc.includes('const RECENT_SNAPSHOT_ASK = Math.max(...RECENT_LIMITS.filter((value) => typeof value === \'number\'))')
-  && clientSrc.includes('loadSnapshot(rangeRef.current, heatRangeRef.current, RECENT_SNAPSHOT_ASK)')
-  // 曾经的实现按「当前档位」要行数：取消轮询后切大档位不会重新请求，数据看起来没变化。
-  && !clientSrc.includes('recentAskRef'))
 check('client t11: the panel does not poll — refresh is manual via the header button',
   // 数据轮询定时器已移除；只剩倒计时自己的 1 s 计时器（只刷新它自己的文本节点）。
   !/setInterval\(\(\) => \{ void tick\(\) \}/.test(clientSrc) && !clientSrc.includes('REFRESH_MS')
@@ -557,11 +552,21 @@ check('client: quota card has a one-click remove plus a restore list for hidden 
     clientSrc.includes("t('hideModule')") && clientSrc.includes('uq-hide-btn')
     && /const readHiddenModules = \(\)[\s\S]*?MODULE_IDS\.includes\(id\)/.test(clientSrc)
     && clientSrc.includes('visibleOrder') && clientSrc.includes("t('hiddenModules')"))
-  check('client: recent rows offer 10/15/20/50/100/all, and all is fetched on demand',
-    /const RECENT_LIMITS = \[10, 15, 20, 50, 100, 'all'\]/.test(clientSrc)
-    && clientSrc.includes("t('recentAllNote'") && clientSrc.includes('RECENT_PAGE')
-    && /const loadRecent = async \(range\)/.test(clientSrc)
-    && clientSrc.includes("params.set('rlimit'"))
+  check('client t13: recent rows default to 10 with a bottom "show N more" plus a customisable step',
+    clientSrc.includes('const RECENT_DEFAULT_SHOWN = 10')
+    && clientSrc.includes('const RECENT_STEP_DEFAULT = 10')
+    && clientSrc.includes('const RECENT_STEP_MAX = 5000')
+    && clientSrc.includes("t('recentShowMore', { n: fmt(step) })")
+    && clientSrc.includes("t('recentStepLabel')") && clientSrc.includes('uq-recent-step')
+    && clientSrc.includes("t('recentRefresh')")
+    // 旧的 6 档快捷按钮整组消失
+    && !clientSrc.includes('RECENT_LIMITS') && !clientSrc.includes('RECENT_PAGE')
+    && !clientSrc.includes('RECENT_SNAPSHOT_ASK') && !clientSrc.includes('recentLimit')
+    // 行数据走 /recent 的 rlimit，且每次追加都按「已显示 + 步长」请求
+    && /const loadRecent = async \(range, limit\)/.test(clientSrc)
+    && /params\.set\('rlimit', String\(limit\)\)/.test(clientSrc)
+    && /fetchRecent\(recentShownRef\.current \+ recentStep\)/.test(clientSrc)
+    && /lsWrite\(LS_RECENT_STEP, next\)/.test(clientSrc))
   check('client heat-week: tooltip wording follows the view (week title + week click hint, not the day one)',
     clientSrc.includes("t('heatWeekClickHint')") && clientSrc.includes("t('heatWeekCovered')")
     && /isWeek \? day\.pickFrom \+ ' ~ ' \+ day\.pickTo : day\.key/.test(clientSrc)
@@ -579,6 +584,11 @@ check('client: quota card has a one-click remove plus a restore list for hidden 
     && !clientSrc.includes('uq-heat-bands') && !clientSrc.includes('heatBands')
     && !clientSrc.includes("heatBands: "))
 }
+check('index t15: official quota entries record the upstream URL and forward it per window',
+  indexSrc.includes('url: KIMI_USAGE_URL') && indexSrc.includes('url: OPENCODE_GO_USAGE_URL')
+  && /apiUrl: typeof officialEntry\.url === 'string' \&\& officialEntry\.url !== '' \? officialEntry\.url : undefined/.test(indexSrc)
+  // 卡片级来源标也要能拿到地址
+  && indexSrc.includes('url: official[id].url'))
 check('index: /usage dead empty-scope branch removed', !indexSrc.includes("scope === ''"))
 check('index: backfill lower bound tracks on-disk coverage only (DEF-1)',
   indexSrc.includes('ledgerLastSeq'))
@@ -1586,7 +1596,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     getItem: (key) => (r5StorageData.has(key) ? r5StorageData.get(key) : null),
     setItem: (key, value) => { r5StorageData.set(key, value) },
   }
-  const r5State = { fixture: r5Fixture(), currentId: r5SidCurrent, opened: [], available: true, urls: [] }
+  const r5State = { fixture: r5Fixture(), currentId: r5SidCurrent, opened: [], available: true, urls: [], recentTotal: 0, quotaCards: null }
   const r5Workspace = {
     selection: { getSnapshot: () => ({ sessionId: r5State.currentId }) },
     openSession: (sessionId) => { r5State.opened.push(sessionId) },
@@ -1604,8 +1614,19 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     clearInterval: () => {},
     fetch: async (url) => {
       r5State.urls.push(String(url))
-      if (String(url).includes('/quota')) return { ok: true, json: async () => ({ cards: [] }) }
+      if (String(url).includes('/quota')) return { ok: true, json: async () => ({ cards: r5State.quotaCards ?? [] }) }
       if (String(url).includes('/config')) return { ok: true, json: async () => ({ config: { providers: {} } }) }
+      // 第十三轮：最近明细走 /recent?rlimit=N，桩按 rlimit 生成对应行数并回同一个 total。
+      if (String(url).includes('/api/recent')) {
+        const rlimit = Number(new URL(String(url), 'http://x').searchParams.get('rlimit') ?? '0')
+        const total = r5State.recentTotal ?? 0
+        const count = Math.min(Number.isSafeInteger(rlimit) && rlimit > 0 ? rlimit : 0, total)
+        const rows = Array.from({ length: count }, (_, index) => ({
+          time: Date.now() - index * 1000, kind: 'step', provider: 'kimi-coding', model: 'model-a',
+          sessionId: 'recent-sid', input: 1, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0,
+        }))
+        return { ok: true, json: async () => ({ rows, total }) }
+      }
       return { ok: true, json: async () => r5State.fixture }
     },
   }
@@ -1690,6 +1711,457 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
   check('client r5: line chart reuses the exact bar model order/colours',
     JSON.stringify(r5Legends(r5Tree)) === JSON.stringify(r5BarLegend), JSON.stringify(r5Legends(r5Tree)))
 
+  // 第十二轮：图例双击 = 只看这一个模型（其余隐藏），再双击恢复全部。
+  // 真实双击会先发两次 click 再发 dblclick，这里按同样顺序模拟。
+  {
+    const legendNodes = (tree) => r5ByTag(tree, 'button')
+      .filter((node) => String(node.props.className ?? '').includes('uq-legend-item'))
+    const hiddenNames = (tree) => legendNodes(tree)
+      .filter((node) => String(node.props.className ?? '').includes('uq-legend-off'))
+      .map((node) => r5Text(node).trim())
+    const dbl = (node) => node.props.onDoubleClick({ stopPropagation() {}, preventDefault() {} })
+    const runChart = async (tab) => {
+      let tree = await r5Mount(r5Fixture())
+      tree = await r5ClickText(tree, tab)
+      const names = legendNodes(tree).map((node) => r5Text(node).trim())
+      // 双击第一个模型：两次 click（净效果回到原样）+ dblclick
+      const first = legendNodes(tree)[0]
+      r5Click(first); r5Click(first); dbl(legendNodes(tree)[0])
+      tree = await r5Settle(r5Page, r5Props)
+      const soloHidden = hiddenNames(tree)
+      // 再双击同一个：恢复全部
+      const again = legendNodes(tree)[0]
+      r5Click(again); r5Click(again); dbl(legendNodes(tree)[0])
+      tree = await r5Settle(r5Page, r5Props)
+      return { names, soloHidden, restored: hiddenNames(tree) }
+    }
+    const barRun = await runChart('柱状图')
+    const lineRun = await runChart('折线图')
+    const expectedSolo = (run) => JSON.stringify(run.soloHidden) === JSON.stringify(run.names.slice(1))
+    check('client t12: double-clicking a chart legend model solos it (bar + line), double-click again restores',
+      barRun.names.length === 3 && lineRun.names.length === 3
+      && expectedSolo(barRun) && barRun.restored.length === 0
+      && expectedSolo(lineRun) && lineRun.restored.length === 0,
+      JSON.stringify({ bar: barRun, line: lineRun }))
+    // 单击仍是逐个显隐：一次 click 只切换它自己
+    let single = await r5Mount(r5Fixture())
+    const singleItem = legendNodes(single).find((node) => r5Text(node).trim() === barRun.names[0])
+    r5Click(singleItem)
+    single = await r5Settle(r5Page, r5Props)
+    check('client t12: a single click still toggles only that model (solo untouched by normal clicks)',
+      JSON.stringify(hiddenNames(single)) === JSON.stringify([barRun.names[0]]),
+      JSON.stringify({ hidden: hiddenNames(single) }))
+  }
+
+  // 第十四轮：聚合维度列表分页（每页 10 条），首页 / 尾页快捷键，切维度/换排序回到第 1 页。
+  {
+    const pageRows = (tree) => r5Rows(tree)
+    // 占位行只用来撑高度，不能算进「本页数据行」，也不该有点击行为。
+    const fillerRows = (tree) => r5All(tree)
+      .filter((node) => node.tag === 'tr' && String(node.props.className ?? '') === 'uq-row-filler')
+    // 占位行必须与所在表的列数一致（按模型 6 列、会话树 8 列），否则会挤歪列宽
+    const fillerCells = (tree, expected) => fillerRows(tree).every((row) => (row.children ?? []).length === expected)
+    const pagerText = (tree) => {
+      const node = r5All(tree).find((entry) => String(entry.props?.className ?? '') === 'uq-pager')
+      return node === undefined ? '' : r5Text(node)
+    }
+    const pagerButton = (tree, label) => r5ByTag(tree, 'button')
+      .find((node) => r5Text(node).trim() === label)
+    const firstButton = (tree) => pagerButton(tree, '首页')
+    const prevButton = (tree) => pagerButton(tree, '上一页')
+    const nextButton = (tree) => pagerButton(tree, '下一页')
+    const lastButton = (tree) => pagerButton(tree, '尾页')
+
+    const many = r5Fixture()
+    many.dimensions.model = Array.from({ length: 25 }, (_, index) => ({
+      key: 'pg-' + String(index).padStart(2, '0'), label: 'pg-' + index,
+      requests: 1, input: 100 - index, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0, models: [],
+    }))
+    many.sessionTree = Array.from({ length: 25 }, (_, index) => ({
+      sessionId: 'tree-' + index,
+      title: 'tree-' + index,
+      self: { requests: 1, input: 100 - index, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0 },
+      total: { requests: 1, input: 100 - index, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0 },
+      children: [],
+    }))
+
+    let tree = await r5Mount(many)
+    tree = await r5ClickText(tree, '按模型')
+    // 四个按钮统一记成「是否禁用」
+    const controlsOf = (view) => ({
+      first: firstButton(view).props.disabled === true,
+      prev: prevButton(view).props.disabled === true,
+      next: nextButton(view).props.disabled === true,
+      last: lastButton(view).props.disabled === true,
+    })
+    const pageOneControls = controlsOf(tree)
+    const firstPageRows = pageRows(tree).length
+    const firstPageText = pagerText(tree)
+    // 尾页：直接跳到最后一页（25 条 → 3 页，末页 5 行）
+    r5Click(lastButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const lastPageRows = pageRows(tree).length
+    const lastPageText = pagerText(tree)
+    const lastPageControls = controlsOf(tree)
+    // 末页只有 5 行数据 → 补 5 行占位，整表高度与满页一致（分页条不上下跳）
+    const lastPageFillers = fillerRows(tree).length
+    const lastPageRowTotal = pageRows(tree).length + lastPageFillers
+    const lastPageFillerCells = fillerCells(tree, 6)
+    // 首页：从第 3 页一键回到第 1 页
+    r5Click(firstButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const backToFirstRows = pageRows(tree).length
+    const backToFirstText = pagerText(tree)
+    // 满页（10 行）不需要占位行
+    const firstPageFillersAfterReturn = fillerRows(tree).length
+    // 上一页 / 下一页仍可用
+    r5Click(nextButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const secondPageRows = pageRows(tree).length
+    const secondPageText = pagerText(tree)
+    // 换排序 → 回到第 1 页
+    r5Click(r5ByTag(tree, 'th')[1])
+    tree = await r5Settle(r5Page, r5Props)
+    const afterSortRows = pageRows(tree).length
+    const afterSortText = pagerText(tree)
+
+    let treeView = await r5Mount(many)
+    treeView = await r5ClickText(treeView, '会话树')
+    const treeFirstRows = pageRows(treeView).length
+    const treePagerText = pagerText(treeView)
+    r5Click(lastButton(treeView))
+    treeView = await r5Settle(r5Page, r5Props)
+    const treeLastRows = pageRows(treeView).length
+    const treeLastText = pagerText(treeView)
+    const treeLastFillers = fillerRows(treeView).length
+    const treeFillerCells = fillerCells(treeView, 8)
+
+    // 第十六轮①：不足一页（单页）时也要补满一页高度并显示分页条
+    const small = r5Fixture()
+    small.dimensions.model = Array.from({ length: 3 }, (_, index) => ({
+      key: 'sm-' + index, label: 'sm-' + index,
+      requests: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0, models: [],
+    }))
+    let single = await r5Mount(small)
+    single = await r5ClickText(single, '按模型')
+    const singleRows = pageRows(single).length
+    const singleFillers = fillerRows(single).length
+    const singlePagerText = pagerText(single)
+    const singleControls = controlsOf(single)
+
+    check('client t14: 10 rows per page, 首页 / 尾页 shortcuts, and short pages padded to a fixed height',
+      firstPageRows === 10 && firstPageText.includes('第 1 / 3 页') && firstPageText.includes('共 25 条')
+      && (pageOneControls.first && pageOneControls.prev && !pageOneControls.next && !pageOneControls.last)
+      && lastPageRows === 5 && lastPageText.includes('第 3 / 3 页')
+      && (lastPageControls.next && lastPageControls.last && !lastPageControls.first && !lastPageControls.prev)
+      && backToFirstRows === 10 && backToFirstText.includes('第 1 / 3 页')
+      && secondPageRows === 10 && secondPageText.includes('第 2 / 3 页')
+      && afterSortRows === 10 && afterSortText.includes('第 1 / 3 页')
+      // 会话树同样分页（按根会话计页）+ 尾页快捷键
+      && treeFirstRows === 10 && treePagerText.includes('第 1 / 3 页')
+      // 高度固定：末页 5 行数据 + 5 行占位 = 满页 10 行；满页不补；占位行列数与表头一致
+      && lastPageFillers === 5 && lastPageRowTotal === 10 && lastPageFillerCells
+      && firstPageFillersAfterReturn === 0
+      && treeLastRows === 5 && treeLastText.includes('第 3 / 3 页') && treeLastFillers === 5 && treeFillerCells
+      // 单页数据：分页条照常显示（四个按钮全禁用），仍补满一页高度
+      && singleRows === 3 && singleFillers === 7 && singlePagerText.includes('第 1 / 1 页')
+      && singlePagerText.includes('共 3 条')
+      && (singleControls.first && singleControls.prev && singleControls.next && singleControls.last),
+      JSON.stringify({
+        firstPageRows, firstPageText, lastPageRows, lastPageText,
+        lastPageFillers, lastPageRowTotal, lastPageFillerCells, firstPageFillersAfterReturn,
+        pageOneControls, lastPageControls,
+        backToFirstRows, backToFirstText, secondPageRows, secondPageText,
+        afterSortRows, afterSortText, treeFirstRows, treePagerText, treeLastRows, treeLastText, treeLastFillers, treeFillerCells,
+        singleRows, singleFillers, singlePagerText, singleControls,
+      }))
+  }
+
+  // 第十四轮：附属说明挪进悬浮提示 + 表头问号弹出列口径说明。
+  {
+    const hintButtons = (tree) => r5All(tree)
+      .filter((node) => node.tag === 'button' && String(node.props.className ?? '').includes('uq-hint-btn'))
+    const hintPopover = (tree) => r5All(tree)
+      .find((node) => String(node.props?.className ?? '') === 'uq-col-hint')
+    const headerOf = (tree, label) => r5ByTag(tree, 'th')
+      .find((node) => r5Text(node).includes(label))
+
+    // ① 问号：只在带说明的列出现；点击弹出说明，且不会改变排序
+    let tree = await r5Mount(r5Fixture())
+    tree = await r5ClickText(tree, '按天')
+    const dayHintCount = hintButtons(tree).length
+    const totalHeader = headerOf(tree, '总 Token')
+    const sortBefore = totalHeader.props['aria-sort']
+    r5Click(hintButtons(tree)[0])
+    tree = await r5Settle(r5Page, r5Props)
+    const openedText = hintPopover(tree) === undefined ? '' : r5Text(hintPopover(tree))
+    const sortAfter = headerOf(tree, '总 Token').props['aria-sort']
+    // 点「知道了」收起
+    const closeBtn = r5ByTag(tree, 'button').find((node) => r5Text(node).trim() === '知道了')
+    r5Click(closeBtn)
+    tree = await r5Settle(r5Page, r5Props)
+    const closedAfterAck = hintPopover(tree) === undefined
+
+    // ② 按对话：展开子行的「· 35%」不再画在行内，只在 title 里
+    tree = await r5ClickText(tree, '按对话')
+    r5Click(r5Rows(tree)[0])
+    tree = await r5Settle(r5Page, r5Props)
+    const subRow = r5All(tree).find((node) => node.tag === 'tr'
+      && String(node.props.className ?? '').includes('uq-sub-row'))
+    const subTotalCell = r5Cells(subRow)[2]
+    const subTotalText = r5Text(subTotalCell)
+
+    // ③ 会话树：「(50%)」与「（含 N 个子对话）」同样只进提示
+    tree = await r5ClickText(tree, '会话树')
+    r5Click(r5Rows(tree)[0])
+    tree = await r5Settle(r5Page, r5Props)
+    const treeParent = r5Rows(tree)[0]
+    const treeChild = r5Rows(tree)[1]
+    const parentTotalCell = r5Cells(treeParent)[2]
+    const childSelfCell = r5Cells(treeChild)[1]
+    const subtotalLabel = r5All(tree).find((node) => node.tag === 'tr'
+      && String(node.props.className ?? '') === 'uq-subtotal')
+
+    check('client t14: inline notes move into tooltips, and column hints open from the header "?"',
+      dayHintCount >= 1
+      && openedText.length > 0 && sortBefore === sortAfter && closedAfterAck
+      // 子行占比：行内只剩 token，占比在 title 里
+      && !subTotalText.includes('%') && String(subTotalCell.props.title).includes('%')
+      // 树的自身占比 / 子对话数 / 合计含子对话
+      && !r5Text(childSelfCell).includes('%') && String(childSelfCell.props.title).includes('%')
+      && !r5Text(parentTotalCell).includes('个子对话') && String(parentTotalCell.props.title).includes('个子对话')
+      && subtotalLabel !== undefined && !r5Text(subtotalLabel).includes('含等待')
+      && String(r5Cells(subtotalLabel)[0].props.title).includes('含等待'),
+      JSON.stringify({
+        dayHintCount, openedText, sortBefore, sortAfter, closedAfterAck,
+        subTotalText, subTotalTitle: subTotalCell.props.title,
+        childSelfText: r5Text(childSelfCell), childSelfTitle: childSelfCell.props.title,
+        parentTotalText: r5Text(parentTotalCell), parentTotalTitle: parentTotalCell.props.title,
+        subtotalText: subtotalLabel === undefined ? '' : r5Text(subtotalLabel),
+      }))
+  }
+
+  // 第十三轮：最近明细改成「默认 10 条 + 底部再展示 N 条（N 可自定义）」。
+  {
+    const recentUrls = () => r5State.urls.filter((url) => url.includes('/api/recent'))
+    const lastLimit = () => {
+      const list = recentUrls()
+      if (list.length === 0) return undefined
+      return Number(new URL(list[list.length - 1], 'http://x').searchParams.get('rlimit'))
+    }
+    // 只数数据行（表头那行是 10 个 <th>，排除掉）
+    const rowCount = (tree) => r5ByTag(tree, 'tr')
+      .filter((row) => (row.children ?? []).length === 10 && (row.children ?? []).every((cell) => cell.tag === 'td')).length
+    const moreButton = (tree) => r5ByTag(tree, 'button')
+      .find((node) => r5Text(node).includes('再展示'))
+    const stepInput = (tree) => r5ByTag(tree, 'input')
+      .find((node) => String(node.props.className ?? '').includes('uq-recent-step'))
+
+    r5State.recentTotal = 42
+    r5State.urls.length = 0
+    let tree = await r5Mount(r5Fixture())
+    const firstLimit = lastLimit()
+    const firstRows = rowCount(tree)
+    // 点两次「再展示」→ rlimit 累加默认步长 10
+    r5Click(moreButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const afterOne = lastLimit()
+    r5Click(moreButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const afterTwo = lastLimit()
+    const afterTwoRows = rowCount(tree)
+    // 把步长改成 12 → 下一次点击只加 12
+    stepInput(tree).props.onChange({ target: { value: '12' } })
+    tree = await r5Settle(r5Page, r5Props)
+    stepInput(tree).props.onBlur()
+    tree = await r5Settle(r5Page, r5Props)
+    r5Click(moreButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const afterCustom = lastLimit()
+    // 非法输入回落上一次的有效值，不会把 rlimit 变成 NaN
+    stepInput(tree).props.onChange({ target: { value: '-3' } })
+    tree = await r5Settle(r5Page, r5Props)
+    stepInput(tree).props.onBlur()
+    tree = await r5Settle(r5Page, r5Props)
+    const stepTextAfterInvalid = stepInput(tree).props.value
+    r5Click(moreButton(tree))
+    tree = await r5Settle(r5Page, r5Props)
+    const afterInvalid = lastLimit()
+
+    check('client t13: "show more" appends the step, the step is editable, and invalid input keeps the last value',
+      firstLimit === 10 && firstRows === 10
+      && afterOne === 20 && afterTwo === 30 && afterTwoRows === 30
+      && afterCustom === 42 && stepTextAfterInvalid === '12' && afterInvalid === 54
+      // 到末尾后按钮禁用，不会无谓地再请求
+      && moreButton(tree).props.disabled === true,
+      JSON.stringify({ firstLimit, firstRows, afterOne, afterTwo, afterTwoRows, afterCustom, stepTextAfterInvalid, afterInvalid }))
+    r5State.recentTotal = 0
+  }
+
+  // 第十六轮②：会话树支持表头排序（兄弟节点逐层排序，默认合计降序）。
+  {
+    const labelText = (row) => {
+      const inner = r5All(row).find((node) => String(node.props?.className ?? '') === 'uq-row-label-text')
+      return inner === undefined ? '' : r5Text(inner)
+    }
+    const labelsOf = (view) => r5Rows(view).map(labelText)
+    const treeColumn = (view, label) => r5ByTag(view, 'th')
+      .find((node) => r5Text(node).includes(label))
+
+    const sortFixture = r5Fixture()
+    const node = (id, title, total, children) => ({
+      sessionId: id,
+      title,
+      self: { requests: 1, input: total, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      total: { requests: 1, input: total, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+      children: children ?? [],
+    })
+    // 三个根：名称顺序 b/a/c，合计顺序 a(300) > c(200) > b(100)
+    sortFixture.sessionTree = [
+      node('r-b', 'zeta', 100),
+      node('r-a', 'alpha', 300, [node('c-1', 'child-y', 20), node('c-2', 'child-x', 60)]),
+      node('r-c', 'mid', 200),
+    ]
+
+    let view = await r5Mount(sortFixture)
+    view = await r5ClickText(view, '会话树')
+    const defaultOrder = labelsOf(view)
+    // 点「名称」→ 升序
+    r5Click(treeColumn(view, '名称'))
+    view = await r5Settle(r5Page, r5Props)
+    const byNameAsc = labelsOf(view)
+    // 再点一次 → 降序
+    r5Click(treeColumn(view, '名称'))
+    view = await r5Settle(r5Page, r5Props)
+    const byNameDesc = labelsOf(view)
+    // 点「合计」→ 默认降序
+    r5Click(treeColumn(view, '合计'))
+    view = await r5Settle(r5Page, r5Props)
+    const byTotalDesc = labelsOf(view)
+    // 展开 alpha（名称排序下降序第一行是 zeta；用合计降序下第一行 alpha 更稳）
+    r5Click(r5Rows(view)[0])
+    view = await r5Settle(r5Page, r5Props)
+    const expandedOrder = labelsOf(view)
+
+    check('client t16: the conversation tree sorts by every column, children included',
+      // 默认合计降序：alpha(300) → mid(200) → zeta(100)
+      JSON.stringify(defaultOrder) === JSON.stringify(['alpha', 'mid', 'zeta'])
+      // 名称升序 / 降序
+      && JSON.stringify(byNameAsc) === JSON.stringify(['alpha', 'mid', 'zeta'])
+      && JSON.stringify(byNameDesc) === JSON.stringify(['zeta', 'mid', 'alpha'])
+      // 合计降序与默认一致
+      && JSON.stringify(byTotalDesc) === JSON.stringify(['alpha', 'mid', 'zeta'])
+      // 展开首行（alpha）后，子对话同样按合计降序：child-x(60) → child-y(20)
+      && JSON.stringify(expandedOrder.slice(0, 3)) === JSON.stringify(['alpha', 'child-x', 'child-y'])
+      && treeColumn(view, '合计').props['aria-sort'] === 'descending',
+      JSON.stringify({ defaultOrder, byNameAsc, byNameDesc, byTotalDesc, expandedOrder }))
+  }
+
+  // 第十七轮：聚合维度的用法提示移到「筛选条件」（维度切换）上方，会话树用对应措辞。
+  {
+    // 页面上有多处 .uq-tabs（时间筛选也有），这里只认「含按天等维度按钮」的那个。
+    const dimTabsOf = (view) => r5All(view).find((node) => node.tag === 'div'
+      && String(node.props?.className ?? '').includes('uq-tabs') && r5Text(node).includes('按天'))
+    const hintNodeOf = (view) => r5All(view)
+      .find((node) => String(node.props?.className ?? '').includes('uq-dim-hint'))
+    const positions = (view) => {
+      // 找同时包含「提示行」与「维度切换」的父容器，比它们在该容器内的先后
+      const hint = hintNodeOf(view)
+      const tabs = dimTabsOf(view)
+      const box = r5All(view).find((node) => (node.children ?? []).includes(hint) && (node.children ?? []).includes(tabs))
+      const kids = box === undefined ? [] : box.children
+      return { hint: kids.indexOf(hint), tabs: kids.indexOf(tabs) }
+    }
+    const hintText = (view) => {
+      const node = hintNodeOf(view)
+      return node === undefined ? '' : r5Text(node)
+    }
+
+    let view = await r5Mount(r5Fixture())
+    const dayPosition = positions(view)
+    const dayText = hintText(view)
+    view = await r5ClickText(view, '会话树')
+    const treePosition = positions(view)
+    const treeText = hintText(view)
+
+    check('client t17: the aggregation usage hint sits above the filter row and follows the active tab',
+      // 在同一个容器里，提示行排在维度切换之前
+      dayPosition.hint >= 0 && dayPosition.hint === dayPosition.tabs - 1
+      && treePosition.hint === treePosition.tabs - 1
+      && dayText.includes('模型明细') && dayText.includes('表头排序')
+      // 会话树展开的是子对话，不是模型明细
+      && treeText.includes('子对话') && !treeText.includes('模型明细'),
+      JSON.stringify({ dayPosition, treePosition, dayText, treeText }))
+  }
+
+  // 第十八轮：展开箭头换成内联 SVG 折角（原 ▾/▸ 文本字形）。
+  {
+    const chevrons = (view) => r5All(view)
+      .filter((node) => node.tag === 'svg' && String(node.props?.className ?? '').includes('uq-chevron'))
+    const openChevrons = (view) => chevrons(view)
+      .filter((node) => String(node.props.className).includes('uq-chevron-open'))
+    const dots = (view) => r5All(view)
+      .filter((node) => String(node.props?.className ?? '') === 'uq-expand-dot')
+    const fillerRowsOf = (view) => r5All(view)
+      .filter((node) => node.tag === 'tr' && String(node.props?.className ?? '') === 'uq-row-filler')
+
+    let view = await r5Mount(r5Fixture())
+    view = await r5ClickText(view, '按对话')
+    const closedCount = chevrons(view).length
+    const closedOpenCount = openChevrons(view).length
+    // 展开首行：该行箭头旋转 90°
+    r5Click(r5Rows(view)[0])
+    view = await r5Settle(r5Page, r5Props)
+    const afterExpandOpen = openChevrons(view).length
+    // 模型子行用圆点占位（叶子节点）
+    const dotCount = dots(view).length
+    // 占位行不能画箭头，否则空行里会冒出一排折角
+    const fillerHasChevron = fillerRowsOf(view)
+      .some((row) => r5All(row).some((node) => node.tag === 'svg'))
+
+    check('client t18: expand arrows are inline SVG chevrons that rotate open, leaves use a dot',
+      closedCount > 0 && closedOpenCount === 0
+      && afterExpandOpen === 1
+      // 子行（叶子）只有圆点、没有折角
+      && dotCount > 0
+      && fillerHasChevron === false
+      // 所有箭头对读屏隐藏（行的 aria-expanded 才是语义来源）
+      && r5All(view).filter((node) => String(node.props?.className ?? '').startsWith('uq-expand'))
+        .every((node) => node.props['aria-hidden'] === true),
+      JSON.stringify({ closedCount, closedOpenCount, afterExpandOpen, dotCount, fillerHasChevron }))
+  }
+
+  // 第十五轮：官方数据悬浮显示对应接口地址。
+  {
+    const kimiUrl = 'https://api.kimi.com/coding/v1/usages'
+    r5State.quotaCards = [{
+      id: 'kimi-coding', displayName: 'Kimi for Coding',
+      official: { status: 'ok', stale: false, url: kimiUrl },
+      windows: [
+        // 官方口径窗口：带 apiUrl
+        {
+          id: '5h', windowKind: 'api', ratio: 0.1, limitSource: 'official-api',
+          resetAt: 1795400000000, resetSource: 'official-api', localTokens: 0, localRequests: 0, apiUrl: kimiUrl,
+        },
+        // 本机推算窗口：没有 apiUrl，不应出现接口地址提示
+        { id: '7d', windowKind: 'rolling', limitSource: 'unknown', resetSource: 'none', localTokens: 5, localRequests: 1 },
+      ],
+    }]
+    const tree = await r5Mount(r5Fixture())
+    const tags = r5All(tree).filter((node) => String(node.props?.className ?? '').includes('uq-tag'))
+    const titleOf = (node) => String(node.props?.title ?? '')
+    const withUrl = tags.filter((node) => titleOf(node).includes(kimiUrl))
+    // 官方窗口的三个落点：卡片来源标、窗口状态标、上限标记（+ 重置时刻那行）
+    const hasLabel = withUrl.some((node) => titleOf(node).includes('官方 API'))
+    const plainWindowTags = tags.filter((node) => titleOf(node) === '')
+    check('client t15: official quota windows expose the upstream API URL on hover',
+      withUrl.length >= 3 && hasLabel && plainWindowTags.length > 0
+      // 隐藏的接口地址不能出现在非官方窗口上
+      && !tags.some((node) => titleOf(node).includes(kimiUrl) && titleOf(node).includes('本机')),
+      JSON.stringify({ totalTags: tags.length, withUrl: withUrl.map(titleOf), plain: plainWindowTags.length }))
+    r5State.quotaCards = null
+  }
+
   // Session dimension: 8 columns incl. the two time columns; expanding a row
   // emits real <tr class="uq-sub-row"> rows with one <td> per header column.
   r5Tree = await r5Mount(r5Fixture())
@@ -1772,6 +2244,53 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     const start = clientSrc.indexOf(`const ${name} = {`)
     return start < 0 ? '' : clientSrc.slice(start, clientSrc.indexOf('\n    }', start))
   }
+  // =========================================================================
+  // 第十二轮：名称列「展开箭头 / 名称 / 跳转按钮」垂直对齐
+  // =========================================================================
+  {
+    // 三处名称单元格都必须走同一条 flex 行（箭头 + 文字 + 按钮），并统一垂直居中。
+    const labelRows = (tree) => r5All(tree).filter((node) => node.tag === 'td'
+      && String(node.props.className ?? '').includes('uq-row-label'))
+    const innerOf = (row) => (row.children ?? []).find((child) => child.tag === 'span'
+      && String(child.props.className ?? '') === 'uq-row-label-inner')
+    const leadOf = (row) => (innerOf(row)?.children ?? []).find((child) => child.tag === 'span'
+      && String(child.props.className ?? '') === 'uq-row-label-lead')
+    const shapeOk = (row) => {
+      const inner = innerOf(row)
+      const lead = leadOf(row)
+      if (inner === undefined || lead === undefined) return false
+      const kids = lead.children ?? []
+      // 名称列分两组：left = 箭头 + 名称，right = 跳转按钮（固定在右侧，不受名字长短影响）
+      return String(kids[0]?.props?.className ?? '').startsWith('uq-expand')
+        && String(kids[1]?.props?.className ?? '') === 'uq-row-label-text'
+        && (inner.children ?? []).slice(1)
+          .every((child) => String(child.props?.className ?? '').includes('uq-open-btn'))
+    }
+    let tree = await r5Mount(r5Fixture())
+    tree = await r5ClickText(tree, '按对话')
+    const r12SessionRows = labelRows(tree).filter((row) => innerOf(row) !== undefined)
+    const r12SessionWithButton = r12SessionRows.filter((row) => (innerOf(row).children ?? []).some((child) => String(child.props?.className ?? '').includes('uq-open-btn')))
+    tree = await r5ClickText(tree, '会话树')
+    const r12TreeRows = labelRows(tree).filter((row) => innerOf(row) !== undefined)
+    const r12TreeWithButton = r12TreeRows.filter((row) => (innerOf(row).children ?? []).some((child) => String(child.props?.className ?? '').includes('uq-open-btn')))
+    check('client t12: name cells use one centred flex row (arrow + label + jump button) in both tables',
+      r12SessionRows.length > 0 && r12SessionWithButton.length > 0
+      && r12SessionRows.every(shapeOk)
+      && r12TreeRows.length > 0 && r12TreeWithButton.length > 0 && r12TreeRows.every(shapeOk)
+      // 旧写法把三个行内盒各自 vertical-align，正是「文字偏下 / 按钮不齐」的根因
+      && !/\.uq-row-label-text \{[^}]*vertical-align: bottom/.test(clientSrc)
+      && /\.uq-row-label-inner \{[^}]*display: flex; align-items: center/.test(clientSrc)
+      // 名称文字必须 flex-grow 占满固定宽度，否则名字长短会把「跳转」按钮顶到不同位置
+      && /\.uq-row-label-lead \{[^}]*flex: 1 1 auto/.test(clientSrc)
+      && /\.uq-open-btn \{[^}]*flex: 0 0 auto/.test(clientSrc)
+      // 行高被 24px 按钮撑高后，其它列若仍按 baseline 对齐就会贴着行顶
+      && /\.uq-table td \{[^}]*vertical-align: middle/.test(clientSrc),
+      JSON.stringify({
+        sessionRows: r12SessionRows.length, sessionWithButton: r12SessionWithButton.length,
+        treeRows: r12TreeRows.length, treeWithButton: r12TreeWithButton.length,
+      }))
+  }
+
   check('client r6: conversation-tree child rows drop the parent-name suffix (i18n key removed on both sides)',
     !clientSrc.includes('treeChildOf') && !clientSrc.includes('parentTitle')
     && !r6DictBody('zh').includes('treeChildOf') && !r6DictBody('en').includes('treeChildOf')
@@ -2867,6 +3386,8 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     r5Tree = await r5Mount(r5Fixture())
     r5Tree = await r5ClickText(r5Tree, '按对话')
     const r7SessionWidthsBefore = r7ColWidthsOf(r7TableWith(r5Tree, '开始时间', '缓存命中'))
+    /** 列宽合计（"280px" → 280），用于校验整表不超出内容区。 */
+    const sumWidths = (widths) => widths.reduce((total, width) => total + Number.parseInt(String(width), 10), 0)
     r5Click(r5Rows(r5Tree)[0])
     r5Tree = await r5Settle(r5Page, r5Props)
     const r7SessionTable = r7TableWith(r5Tree, '开始时间', '缓存命中')
@@ -2898,7 +3419,13 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       && [r7SessionTable, r7DayTable, r7TreeTable]
         .every((table) => String(table.props.className).includes('uq-table-fixed'))
       && /\.uq-table-fixed \{ table-layout: fixed/.test(clientSrc)
-      && clientSrc.includes('fixedColgroup(columns)') && clientSrc.includes('TREE_COLUMN_WIDTHS.map'),
+      && clientSrc.includes('fixedColgroup(columns)') && clientSrc.includes('TREE_COLUMNS.map((column) => h(\'col\'')
+      // 第十八轮：两张 8 列表都必须装进内容区（约 1046px），否则最后一列「结束时间」被裁。
+      // 名称列也必须一致，否则切标签时列位置会跳。
+      && sumWidths(r7SessionWidthsBefore) <= 1010
+      && sumWidths(r7TreeWidthsBefore) <= 1010
+      && r7SessionWidthsBefore[0] === r7TreeWidthsBefore[0]
+      && sumWidths(r7TreeWidthsBefore.slice(-2)) === 260,
       JSON.stringify({
         session: [r7SessionWidthsBefore, r7SessionWidthsAfter], day: [r7DayWidthsBefore, r7DayWidthsAfter],
         tree: [r7TreeWidthsBefore, r7TreeWidthsAfter], sessionSubRows: r7SessionSubRows.length, treeRows: r7TreeRowsExpanded,
