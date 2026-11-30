@@ -188,6 +188,8 @@ DeepSeek Harness（DSH）插件：侧栏「**Token用量统计**」面板 + `/us
       换成聚合维度列表里那套 **SVG 折角**（14×14 尺寸盒、12px、描边 3、展开时旋转 90°、
       150ms 过渡），收起/展开的语义不变（`aria-expanded` + `aria-label` 仍由按钮承担，
       图形 `aria-hidden`）。`.uq-collapse-btn` 改用 flex 居中，不再靠 `line-height` 撑字形。
+  33. **名称列首次点击即倒序**：聚合维度各表（含会话树）点表头换列排序时，一律从**倒序**开始
+      （名称列也从 Z→A，原先只有数值列是倒序、名称列特殊处理成升序）。再点一次切换正序。
 - **第七轮**（版本号不变。本轮为**纯客户端改动**——`client.js`、内嵌 zh/en 词典与 `locale/*.json`
   面板描述、`test/selfcheck.mjs`；**浏览器半由 HMR 热更新即时生效**。`index.js` / `ledger.js` 未改，
   热力图独立窗口参数 `hfrom` / `hto` 仍是第六轮 Host 字节：**没重启过 DSH 时第 2 条自动走客户端兜底

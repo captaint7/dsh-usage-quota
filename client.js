@@ -1531,7 +1531,8 @@ window.__ModuleLoader__.load({
       const current = Math.min(page, pageCount - 1)
       const pageRows = sorted.slice(current * DIM_PAGE_SIZE, current * DIM_PAGE_SIZE + DIM_PAGE_SIZE)
       const clickHeader = (id) => {
-        setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: id === 'label' ? 1 : -1 })
+        // 第二十六轮：换列时一律从**倒序**开始（名称列也从 Z→A，不再先给升序）。
+        setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: -1 })
       }
       const headerCells = columns.map((column) => {
         const marked = fallbackTimes && (column.id === 'firstTime' || column.id === 'lastTime')
@@ -3159,7 +3160,8 @@ window.__ModuleLoader__.load({
       }), [sort.col, sort.dir, fallbackTimes])
       const sorted = sortNodes(roots)
       const clickHeader = (id) => {
-        setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: id === 'label' ? 1 : -1 })
+        // 第二十六轮：换列时一律从**倒序**开始（名称列也从 Z→A，不再先给升序）。
+        setSort((prev) => prev.col === id ? { col: id, dir: -prev.dir } : { col: id, dir: -1 })
         setPage(0)
       }
       const visited = new Set()

@@ -2081,14 +2081,14 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     let view = await r5Mount(sortFixture)
     view = await r5ClickText(view, '会话树')
     const defaultOrder = labelsOf(view)
-    // 点「名称」→ 升序
-    r5Click(treeColumn(view, '名称'))
-    view = await r5Settle(r5Page, r5Props)
-    const byNameAsc = labelsOf(view)
-    // 再点一次 → 降序
+    // 点「名称」→ 第二十六轮起首次点击为**倒序**（Z→A）
     r5Click(treeColumn(view, '名称'))
     view = await r5Settle(r5Page, r5Props)
     const byNameDesc = labelsOf(view)
+    // 再点一次 → 切换成正序
+    r5Click(treeColumn(view, '名称'))
+    view = await r5Settle(r5Page, r5Props)
+    const byNameAsc = labelsOf(view)
     // 点「合计」→ 默认降序
     r5Click(treeColumn(view, '合计'))
     view = await r5Settle(r5Page, r5Props)
@@ -2101,15 +2101,52 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     check('client t16: the conversation tree sorts by every column, children included',
       // 默认合计降序：alpha(300) → mid(200) → zeta(100)
       JSON.stringify(defaultOrder) === JSON.stringify(['alpha', 'mid', 'zeta'])
-      // 名称升序 / 降序
-      && JSON.stringify(byNameAsc) === JSON.stringify(['alpha', 'mid', 'zeta'])
+      // 名称：首次点击即倒序（zeta→alpha），再点切换成正序
       && JSON.stringify(byNameDesc) === JSON.stringify(['zeta', 'mid', 'alpha'])
+      && JSON.stringify(byNameAsc) === JSON.stringify(['alpha', 'mid', 'zeta'])
       // 合计降序与默认一致
       && JSON.stringify(byTotalDesc) === JSON.stringify(['alpha', 'mid', 'zeta'])
       // 展开首行（alpha）后，子对话同样按合计降序：child-x(60) → child-y(20)
       && JSON.stringify(expandedOrder.slice(0, 3)) === JSON.stringify(['alpha', 'child-x', 'child-y'])
       && treeColumn(view, '合计').props['aria-sort'] === 'descending',
       JSON.stringify({ defaultOrder, byNameAsc, byNameDesc, byTotalDesc, expandedOrder }))
+  }
+
+  // 第二十六轮：聚合维度各表的名称列，首次点击就按**倒序**排（不再先给正序）。
+  {
+    const labelText = (row) => {
+      const inner = r5All(row).find((node) => String(node.props?.className ?? '') === 'uq-row-label-text')
+      return inner === undefined ? '' : r5Text(inner)
+    }
+    const labelsOf = (view) => r5Rows(view).map(labelText)
+    const dimFixture = r5Fixture()
+    // 用量刻意与名称顺序相反：默认（合计降序）是 alpha→charlie，名称倒序是 charlie→alpha，
+    // 这样「点名称后变成 charlie 打头」只可能来自排序方向，而不是原本的顺序。
+    dimFixture.dimensions.model = [
+      { key: 'alpha', label: 'alpha', requests: 1, input: 30, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, models: [] },
+      { key: 'bravo', label: 'bravo', requests: 1, input: 20, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, models: [] },
+      { key: 'charlie', label: 'charlie', requests: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, models: [] },
+    ]
+    let view = await r5Mount(dimFixture)
+    view = await r5ClickText(view, '按模型')
+    const beforeClick = labelsOf(view)
+    const nameHeader = r5ByTag(view, 'th').find((node) => r5Text(node).includes('名称'))
+    r5Click(nameHeader)
+    view = await r5Settle(r5Page, r5Props)
+    const afterFirstClick = labelsOf(view)
+    r5Click(r5ByTag(view, 'th').find((node) => r5Text(node).includes('名称')))
+    view = await r5Settle(r5Page, r5Props)
+    const afterSecondClick = labelsOf(view)
+
+    check('client t26: the aggregation name column starts descending on the first header click',
+      // 默认合计降序：alpha(30) → bravo(20) → charlie(10)
+      JSON.stringify(beforeClick) === JSON.stringify(['alpha', 'bravo', 'charlie'])
+      // 首次点名称 → 倒序
+      && JSON.stringify(afterFirstClick) === JSON.stringify(['charlie', 'bravo', 'alpha'])
+      // 再点 → 正序
+      && JSON.stringify(afterSecondClick) === JSON.stringify(['alpha', 'bravo', 'charlie'])
+      && r5ByTag(view, 'th').find((node) => r5Text(node).includes('名称')).props['aria-sort'] === 'ascending',
+      JSON.stringify({ beforeClick, afterFirstClick, afterSecondClick }))
   }
 
   // 第十九轮：配额窗口里的 token 用 K/M/B 紧凑显示，精确值在悬浮提示里。
