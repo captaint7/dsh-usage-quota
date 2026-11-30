@@ -301,6 +301,51 @@ console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAI
     // 月窗口跨两个小时的同一模型：合并成一个桶（5000 + 7000）
     && windowOf('fixedP', 'month')?.localModels?.[0]?.tokens === 12000,
     JSON.stringify({ fiveHour: fixed5h?.localModels, month: windowOf('fixedP', 'month')?.localModels }))
+
+  // 第二十七轮：会话 / 供应商 / 模型三维筛选 + 联动候选项。
+  {
+    const SNAP = '/usage-quota/api/snapshot'
+    const snapWith = async (query) => (await capturedQ.routes.get(SNAP)
+      .resource(new Request('http://x' + SNAP + query))).json()
+    const plain = await snapWith('')
+    const byProvider = await snapWith('?provider=fixedP')
+    const byModel = await snapWith('?model=fp-m')
+    const bySession = await snapWith('?session=session-quota-1')
+    const impossible = await snapWith('?provider=fixedP&model=deepseek-chat')
+
+    const providerRows = (snap) => (snap.dimensions.provider ?? []).map((row) => row.key)
+    const modelRows = (snap) => (snap.dimensions.model ?? []).map((row) => row.key)
+    check('index t27: snapshot filters by session/provider/model and narrows the linked facet lists',
+      // 无筛选：三个候选项都齐
+      plain.filters?.facets !== undefined
+      && JSON.stringify(plain.filters.facets.providers) === JSON.stringify(['DeepSeek', 'fixedP'])
+      && JSON.stringify(plain.filters.facets.models) === JSON.stringify(['deepseek-chat', 'fp-m'])
+      && plain.filters.facets.sessions.length === 1 && plain.filters.facets.sessions[0].id === 'session-quota-1'
+      // 选中 fixedP：维度表只剩 fixedP，模型候选被收窄成 fp-m；供应商候选仍给两个（忽略自身）
+      && JSON.stringify(providerRows(byProvider)) === JSON.stringify(['fixedP'])
+      && JSON.stringify(byProvider.filters.facets.models) === JSON.stringify(['fp-m'])
+      && JSON.stringify(byProvider.filters.facets.providers) === JSON.stringify(['DeepSeek', 'fixedP'])
+      && byProvider.filters.provider === 'fixedP'
+      // 选中 fp-m：供应商候选只剩 fixedP，维度表只剩一个模型
+      && JSON.stringify(byModel.filters.facets.providers) === JSON.stringify(['fixedP'])
+      && JSON.stringify(modelRows(byModel)) === JSON.stringify(['fp-m'])
+      // 选中该会话：行数与非空 KPI
+      && bySession.counts.lines === plain.counts.lines
+      && bySession.filters.session === 'session-quota-1'
+      // 互斥组合：没有任何行，但候选项仍给出「模型属于哪个供应商」，
+      // 并且当前选中的值始终留在列表首位（否则用户无法回到该值）
+      && impossible.counts.lines === 0
+      && JSON.stringify(impossible.filters.facets.providers) === JSON.stringify(['fixedP', 'DeepSeek'])
+      && JSON.stringify(impossible.dimensions.model ?? []) === JSON.stringify([])
+      // 筛选同样作用于热力图与最近明细
+      && Array.isArray(byProvider.heatmap) && byProvider.heatmap.length <= plain.heatmap.length,
+      JSON.stringify({
+        plain: plain.filters.facets,
+        byProvider: { rows: providerRows(byProvider), models: byProvider.filters.facets.models, providers: byProvider.filters.facets.providers },
+        byModel: byModel.filters.facets.providers,
+        impossible: { lines: impossible.counts.lines, providers: impossible.filters.facets.providers },
+      }))
+  }
   const handlerQ = capturedQ.command.handler
   const monthText = await handlerQ({ rawInput: 'month', signal: AbortSignal.timeout(1000) })
   const allText = await handlerQ({ rawInput: 'all', signal: AbortSignal.timeout(1000) })
@@ -551,11 +596,17 @@ check('client: quota card has a one-click remove plus a restore list for hidden 
   const moduleIdsBlock = blockOf('const MODULE_IDS = [')
   check('client t6: conversation tree is a dimension tab and no longer a standalone module',
     /const DIM_TABS = \[[\s\S]*?id: 'tree', key: 'dimTree'/.test(clientSrc)
-    && moduleIdsBlock.includes("'dimensions'")
+    && moduleIdsBlock.includes("'details'")
     && !moduleIdsBlock.includes("'sessionTree'"),
     moduleIdsBlock)
-  check('client: default module order puts the provider-quota module last',
-    /const MODULE_IDS = \['charts', 'dimensions', 'recent', 'quota'\]/.test(clientSrc), moduleIdsBlock)
+  // 第三十二轮：原「用量图表」与「聚合维度」合并成一个「用量明细」模块。
+  check('client: default module order is details → recent → quota (charts merged into details)',
+    /const MODULE_IDS = \['details', 'recent', 'quota'\]/.test(clientSrc)
+    && !moduleIdsBlock.includes("'charts'") && !moduleIdsBlock.includes("'dimensions'")
+    && clientSrc.includes("moduleDetails: '用量明细'")
+    // 合并后的顺序：列表 → 图表 → 热力图
+    && /const moduleBodies = \{[\s\S]*?details: h\('div', null,[\s\S]*?uq-details-section[\s\S]*?SessionTreePanel[\s\S]*?ChartsPanel[\s\S]*?HeatmapSvg/.test(clientSrc),
+    moduleIdsBlock)
   check('client: the KPI row states the K/M/B conversion in a small note',
     clientSrc.includes("t('scaleHint')") && clientSrc.includes('uq-note uq-scale-hint'))
   check('client: every module header can hide the whole module, with a restore row',
@@ -573,7 +624,7 @@ check('client: quota card has a one-click remove plus a restore list for hidden 
     && !clientSrc.includes('RECENT_LIMITS') && !clientSrc.includes('RECENT_PAGE')
     && !clientSrc.includes('RECENT_SNAPSHOT_ASK') && !clientSrc.includes('recentLimit')
     // 行数据走 /recent 的 rlimit，且每次追加都按「已显示 + 步长」请求
-    && /const loadRecent = async \(range, limit\)/.test(clientSrc)
+    && /const loadRecent = async \(range, limit, filters\)/.test(clientSrc)
     && /params\.set\('rlimit', String\(limit\)\)/.test(clientSrc)
     && /fetchRecent\(recentShownRef\.current \+ recentStep\)/.test(clientSrc)
     && /lsWrite\(LS_RECENT_STEP, next\)/.test(clientSrc))
@@ -1651,7 +1702,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     getItem: (key) => (r5StorageData.has(key) ? r5StorageData.get(key) : null),
     setItem: (key, value) => { r5StorageData.set(key, value) },
   }
-  const r5State = { fixture: r5Fixture(), currentId: r5SidCurrent, opened: [], available: true, urls: [], recentTotal: 0, quotaCards: null }
+  const r5State = { fixture: r5Fixture(), currentId: r5SidCurrent, opened: [], available: true, urls: [], recentTotal: 0, quotaCards: null, facetTable: undefined }
   const r5Workspace = {
     selection: { getSnapshot: () => ({ sessionId: r5State.currentId }) },
     openSession: (sessionId) => { r5State.opened.push(sessionId) },
@@ -1672,8 +1723,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       if (String(url).includes('/quota')) return { ok: true, json: async () => ({ cards: r5State.quotaCards ?? [] }) }
       if (String(url).includes('/config')) return { ok: true, json: async () => ({ config: { providers: {} } }) }
       // 第十三轮：最近明细走 /recent?rlimit=N，桩按 rlimit 生成对应行数并回同一个 total。
-      if (String(url).includes('/api/recent')) {
-        const rlimit = Number(new URL(String(url), 'http://x').searchParams.get('rlimit') ?? '0')
+      if (String(url).includes('/api/recent')) {        const rlimit = Number(new URL(String(url), 'http://x').searchParams.get('rlimit') ?? '0')
         const total = r5State.recentTotal ?? 0
         const count = Math.min(Number.isSafeInteger(rlimit) && rlimit > 0 ? rlimit : 0, total)
         const rows = Array.from({ length: count }, (_, index) => ({
@@ -1681,6 +1731,10 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
           sessionId: 'recent-sid', input: 1, cacheRead: 0, cacheWrite: 0, output: 1, reasoning: 0,
         }))
         return { ok: true, json: async () => ({ rows, total }) }
+      }
+      // 第二十七轮：三维筛选——测试可注入 facetTable，按查询参数返回联动后的快照。
+      if (String(url).includes('/api/snapshot') && typeof r5State.facetTable === 'function') {
+        return { ok: true, json: async () => r5State.facetTable(new URL(String(url), 'http://x').searchParams) }
       }
       return { ok: true, json: async () => r5State.fixture }
     },
@@ -2112,6 +2166,195 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       JSON.stringify({ defaultOrder, byNameAsc, byNameDesc, byTotalDesc, expandedOrder }))
   }
 
+  // 第二十七轮：会话 / 供应商 / 模型三维筛选条 + 联动。
+  {
+    const baseFixture = r5Fixture()
+    /** 桩：按 provider 收窄模型候选（模拟 Host 的联动 facets）。 */
+    r5State.facetTable = (params) => {
+      const provider = params.get('provider') ?? ''
+      const model = params.get('model') ?? ''
+      const session = params.get('session') ?? ''
+      return {
+        ...baseFixture,
+        filters: {
+          provider, model, session,
+          facets: {
+            // 每一维忽略自身：provider 选择不影响 provider 列表
+            providers: ['alpha-ai', 'beta-ai'],
+            models: provider === 'alpha-ai' ? ['a-1'] : provider === 'beta-ai' ? ['b-1'] : ['a-1', 'b-1'],
+            sessions: [{ id: 's-1', title: 'first session' }, { id: 's-2', title: 'second session' }],
+          },
+        },
+      }
+    }
+    const snapUrls = () => r5State.urls.filter((url) => url.includes('/api/snapshot'))
+    const lastParams = () => new URL(snapUrls()[snapUrls().length - 1], 'http://x').searchParams
+    /** FilterSelect 的函数体（用来断言它没有回退成原生 select）。 */
+    const filterSrc = (() => {
+      const start = clientSrc.indexOf('function FilterSelect(')
+      const end = clientSrc.indexOf('function ModuleShell(')
+      return start < 0 || end < start ? '' : clientSrc.slice(start, end)
+    })()
+    /** 第三十轮：筛选控件改成自绘浮层——按钮 + 展开后的 .uq-filter-option 列表。 */
+    const filterButton = (view, label) => r5ByTag(view, 'button')
+      .find((node) => String(node.props.className ?? '').includes('uq-filter-select')
+        && String(node.props['aria-label'] ?? '') === label)
+    const menuOf = (view, label) => r5All(view)
+      .find((node) => String(node.props?.className ?? '') === 'uq-filter-menu'
+        && String(node.props['aria-label'] ?? '') === label)
+    const itemsOf = (view, label) => (menuOf(view, label)?.children ?? [])
+    const menuTexts = (view, label) => itemsOf(view, label).map((node) => r5Text(node))
+    const menuTitles = (view, label) => itemsOf(view, label).map((node) => String(node.props?.title ?? ''))
+    /** 打开某个下拉并读出它的选项（按 aria-label 定位，互不串味；已展开则不重复点击）。 */
+    const openMenu = async (view, label) => {
+      let current = view
+      if (menuOf(current, label) === undefined) {
+        r5Click(filterButton(current, label))
+        current = await r5Settle(r5Page, r5Props)
+      }
+      return { view: current, texts: menuTexts(current, label), titles: menuTitles(current, label) }
+    }
+    /** 在菜单里点某个选项（先打开、再点、再等一次渲染）。 */
+    const chooseOption = async (view, label, text) => {
+      const opened = await openMenu(view, label)
+      const target = itemsOf(opened.view, label).find((node) => r5Text(node) === text)
+      if (target === undefined) throw new Error('option not found: ' + text)
+      r5Click(target)
+      return r5Settle(r5Page, r5Props)
+    }
+
+    let view = await r5Mount(baseFixture)
+    const providerSelect = filterButton(view, '供应商')
+    const modelSelect = filterButton(view, '模型')
+    const sessionSelect = filterButton(view, '会话')
+    const modelMenu = await openMenu(view, '模型')
+    const sessionMenu = await openMenu(modelMenu.view, '会话')
+    view = await r5Settle(r5Page, r5Props)
+    const initialModels = modelMenu.texts
+    const initialSessions = sessionMenu.texts
+
+    // 选供应商 → 发一次带 provider 的快照请求，模型候选随之收窄
+    view = await chooseOption(view, '供应商', 'beta-ai')
+    const afterProviderParams = lastParams().get('provider')
+    const narrowedModels = (await openMenu(view, '模型')).texts
+    view = await r5Settle(r5Page, r5Props)
+    // 选模型 → 请求带 model；清除筛选把三项一起清掉
+    view = await chooseOption(view, '模型', 'b-1')
+    const afterModelParams = lastParams().get('model')
+    const clearButton = r5ByTag(view, 'button').find((node) => r5Text(node).includes('清除筛选'))
+    if (clearButton !== undefined) clearButton.props.onClick({ stopPropagation: () => {} })
+    view = await r5Settle(r5Page, r5Props)
+    const afterClear = { provider: lastParams().get('provider'), model: lastParams().get('model') }
+    const restoredModels = (await openMenu(view, '模型')).texts
+    view = await r5Settle(r5Page, r5Props)
+
+    check('client t28: session/provider/model filters are linked and drive the snapshot request',
+      // 三个下拉都在，且默认「全部」
+      providerSelect !== undefined && modelSelect !== undefined && sessionSelect !== undefined
+      && filterButton(view, '供应商').props.title === '全部'
+      && JSON.stringify(initialModels) === JSON.stringify(['全部', 'a-1', 'b-1'])
+      && initialSessions.length === 3
+      // 选供应商后：请求带 provider=beta-ai，模型候选只剩 b-1（联动）
+      && afterProviderParams === 'beta-ai'
+      && JSON.stringify(narrowedModels) === JSON.stringify(['全部', 'b-1'])
+      // 选模型后：请求带 model=b-1
+      && afterModelParams === 'b-1'
+      // 清除筛选：回到不带筛选的快照请求
+      && afterClear.provider === null && afterClear.model === null
+      && JSON.stringify(restoredModels) === JSON.stringify(['全部', 'a-1', 'b-1'])
+      // 第三十轮：筛选框与浮层**同为 168px**，超长项省略号 + title 全名
+      && /\.uq-filter-select \{[^}]*width: 168px/.test(clientSrc)
+      && /\.uq-filter-menu \{[^}]*width: 168px/.test(clientSrc)
+      && /\.uq-filter-option \{[^}]*text-overflow: ellipsis/.test(clientSrc)
+      // 筛选控件本身不再是原生 select（别的模块还有 select，所以要按函数体切出来看）
+      && filterSrc.includes("className: 'uq-filter-menu'") && !filterSrc.includes("h('select'")
+      // 第三十一轮回归：组件必须用 h(Component) 渲染。直接调用 FilterSelect({...}) 会把它的
+      // useState 记进 Page 的 hook 链，而 Page 在 snap 未加载时会提前 return——两轮 hook
+      // 数量不同，React 抛错整块面板白屏。
+      && clientSrc.includes('h(FilterSelect, {') && !/^\s+FilterSelect\(\{/m.test(clientSrc)
+      && JSON.stringify(sessionMenu.titles) === JSON.stringify(['全部', 'first session', 'second session'])
+      && filterButton(view, '会话').props.title === '全部',
+      JSON.stringify({ initialModels, initialSessions, afterProviderParams, narrowedModels, afterModelParams, afterClear, restoredModels }))
+    r5State.facetTable = undefined
+  }
+
+  // 第三十三轮：① 热力图 日/周 分段控件的选中态能看出来；② 区间超限说明挪到
+  // 「截至日期」输入框右侧。
+  {
+    const heatFixture = r5Fixture()
+    const from = new Date(2026, 0, 1).getTime()
+    // 快照宣告的窗口带 clamped=true → 说明「所选区间超限，只画最近 366 天」要出现
+    heatFixture.heatmapWindow = { from, to: from + 366 * 86400e3, clamped: true }
+    r5StorageData.clear()
+    // 自定义区间（只有自定义档会显示两个日期输入）
+    r5StorageData.set('dsh-usage-quota:heatRange', JSON.stringify({ preset: 'custom', from: '2024-01-01', to: '2026-12-31' }))
+    let view = await r5Mount(heatFixture)
+    const classNameOf = (node) => String(node.props?.className ?? '')
+    const grainButtons = () => r5All(view).filter((node) => node.tag === 'button'
+      && ['日', '周'].includes(r5Text(node).trim()) && classNameOf(node).includes('uq-seg') === false)
+      .filter((node) => ['日', '周'].includes(r5Text(node).trim()))
+    const onOf = () => r5All(view).filter((node) => classNameOf(node).includes('uq-seg-on')).map((node) => r5Text(node).trim())
+    const initialOn = onOf()
+    const weekButton = r5All(view).find((node) => node.tag === 'button' && r5Text(node).trim() === '周')
+    r5Click(weekButton)
+    view = await r5Settle(r5Page, r5Props)
+    const afterWeekOn = onOf()
+
+    // ② 说明行在自定义日期行的「截至日期」输入框右侧
+    const customRow = r5All(view).find((node) => classNameOf(node) === 'uq-heat-range-custom')
+    const customKids = customRow?.children ?? []
+    const clampIndex = customKids.findIndex((node) => classNameOf(node).includes('uq-heat-clamped'))
+    const toInputIndex = customKids.findIndex((node) => node.tag === 'input' && String(node.props['aria-label'] ?? '') === '结束日期')
+    const headHasClamp = r5All(view)
+      .filter((node) => classNameOf(node) === 'uq-heat-head')
+      .some((node) => r5All(node).some((child) => classNameOf(child).includes('uq-heat-clamped')))
+
+    check('client t33: heat grain toggle shows its selected state, and the clamp note sits next to the end date',
+      // ① 选中态：默认「日」选中，点「周」后转移
+      JSON.stringify(initialOn) === JSON.stringify(['日'])
+      && JSON.stringify(afterWeekOn) === JSON.stringify(['周'])
+      // CSS 特异性修复（原 .uq-seg-on 被 .uq-seg > button 覆盖）
+      && /\.uq-seg > button\.uq-seg-on \{[^}]*background/.test(clientSrc)
+      // ② 说明行在自定义行内、且紧跟在截至日期输入框之后
+      && customRow !== undefined && clampIndex >= 0 && toInputIndex >= 0 && clampIndex === toInputIndex + 1
+      && r5Text(customKids[clampIndex]).includes('366')
+      // 标题行里不再有这条说明
+      && headHasClamp === false
+      // 传给 HeatRangeBar 的 clampHint 来自 cells.clamped
+      && clientSrc.includes('clampHint: cells.clamped ? t(\'heatClampedHint\')'),
+      JSON.stringify({ initialOn, afterWeekOn, clampIndex, toInputIndex, headHasClamp }))
+    r5StorageData.clear()
+  }
+
+  // 第三十二轮：「用量图表」与「聚合维度」合并为「用量明细」，
+  // 自上而下 = 聚合列表 → 图表 → 热力图。
+  {
+    const view = await r5Mount(r5Fixture())
+    const all = r5All(view)
+    const idxOf = (predicate) => all.findIndex(predicate)
+    const classNameOf = (node) => String(node.props?.className ?? '')
+    const moduleTitles = all.filter((node) => classNameOf(node) === 'uq-section-title').map((node) => r5Text(node))
+    // 三个分区按文档顺序排列
+    const dimTabsIndex = idxOf((node) => node.tag === 'div' && classNameOf(node) === 'uq-tabs' && r5Text(node).includes('按对话'))
+    const chartTabsIndex = idxOf((node) => node.tag === 'div' && classNameOf(node) === 'uq-tabs' && r5Text(node).includes('柱状图'))
+    const heatIndex = idxOf((node) => classNameOf(node) === 'uq-heat-svg')
+    const sections = all.filter((node) => classNameOf(node) === 'uq-details-section').length
+    const moduleCount = all.filter((node) => classNameOf(node) === 'uq-module').length
+
+    check('client t32: charts and aggregations merged into one 用量明细 module (lists → charts → heatmap)',
+      // 只剩 3 个模块；合并后的模块叫「用量明细」，热力图的小标题落在它内部
+      moduleCount === 3
+      && JSON.stringify(moduleTitles) === JSON.stringify(['用量明细', '用量热力图', '最近请求明细', '供应商配额窗口'])
+      && sections === 3
+      // 文档顺序：维度切换 < 图表切换 < 热力图
+      && dimTabsIndex > 0 && dimTabsIndex < chartTabsIndex && chartTabsIndex < heatIndex
+      // 聚合列表与图表同属一个模块（同一个 .uq-details-section 的兄弟位置）
+      && clientSrc.includes("details: h('div', null,")
+      && !clientSrc.includes('charts: h(ChartsPanel')
+      && !clientSrc.includes('dimensions: h('),
+      JSON.stringify({ moduleTitles, sections, dimTabsIndex, chartTabsIndex, heatIndex }))
+  }
+
   // 第二十六轮：聚合维度各表的名称列，首次点击就按**倒序**排（不再先给正序）。
   {
     const labelText = (row) => {
@@ -2303,6 +2546,11 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       // 旧的字形字符已彻底移除
       && !clientSrc.includes("collapsed ? '▸' : '▾'"),
       JSON.stringify({ moduleTitle, before: initial.length, after: afterCollapse.slice(0, 2) }))
+    // 收起的模块状态会写进 localStorage：这里恢复展开并清空存储，
+    // 否则后面的用例拿到的首模块（现在就是「用量明细」）是收起状态。
+    r5Click(caretButtons(view)[0])
+    await r5Settle(r5Page, r5Props)
+    r5StorageData.clear()
   }
 
   // 第十五轮：官方数据悬浮显示对应接口地址。
@@ -3257,7 +3505,8 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     ).matchAll(/\{ id: '([a-z]+)'/g)].map((match) => match[1])
     r5StorageData.clear()
     r5Tree = await r5Mount(r5Fixture())
-    const r7ChartTabs = r5All(r5Tree).find((node) => node.tag === 'div' && String(node.props.className ?? '') === 'uq-tabs')
+    const r7ChartTabs = r5All(r5Tree).find((node) => node.tag === 'div'
+      && String(node.props.className ?? '') === 'uq-tabs' && r5Text(node).includes('柱状图'))
     const r7TabLabels = r5ByTag(r7ChartTabs, 'button').map((node) => r5Text(node).trim())
     // locale 元描述同样不能残留走势图（面板说明随实现一起清）
     const r7ZhLocale = readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8')

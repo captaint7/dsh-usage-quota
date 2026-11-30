@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
      *  本清单内的 id，旧 localStorage 里残留的 'sessionTree' 会被静默丢弃。
      *  第十轮：供应商配额窗口默认排到最下方（用量分析优先），用户拖拽过的顺序
      *  仍以 localStorage 为准，不被这次默认值变更覆盖。 */
-    const MODULE_IDS = ['charts', 'dimensions', 'recent', 'quota']
+    const MODULE_IDS = ['details', 'recent', 'quota']
     /** 功能 6 快捷维度（契约 §6.2；第四轮只保留 全部/当日/昨天/本周/当月/自定义）；
      *  all 不传参，custom 由用户选择起止「日」换算为半开 from/to。 */
     const TIME_PRESETS = [
@@ -163,7 +163,7 @@ window.__ModuleLoader__.load({
       srcLocalFixed: '本机固定',
       srcUnknown: '未知',
       officialError: '官方接口读取失败：{message}',
-      dimTitle: '聚合维度',
+      moduleDetails: '用量明细',
       dimDay: '按天',
       dimMonth: '按月',
       dimModel: '按模型',
@@ -266,6 +266,13 @@ window.__ModuleLoader__.load({
       timeTo: '结束日期',
       timeCustomHint: '只选日期：起始日 00:00 起、截止日次日 00:00 止；留空起始视为不限，留空截止视为当前时刻',
       timeInvalid: '起始日期必须早于结束日期',
+      filterGroup: '维度筛选',
+      filterAll: '全部',
+      filterProvider: '供应商',
+      filterModel: '模型',
+      filterSession: '会话',
+      filterClear: '清除筛选',
+      filterActive: '已筛选 {n} 项',
       chartBar: '柱状图',
       chartLine: '折线图',
       chartPie: '饼图',
@@ -390,7 +397,7 @@ window.__ModuleLoader__.load({
       srcLocalFixed: 'local fixed',
       srcUnknown: 'unknown',
       officialError: 'Official read failed: {message}',
-      dimTitle: 'Aggregations',
+      moduleDetails: 'Usage details',
       dimDay: 'By day',
       dimMonth: 'By month',
       dimModel: 'By model',
@@ -492,6 +499,13 @@ window.__ModuleLoader__.load({
       timeTo: 'End date',
       timeCustomHint: 'Dates only: start at 00:00 of the start day, end at 00:00 of the day after the end day; empty start = no lower bound, empty end = now',
       timeInvalid: 'Start date must be earlier than end date',
+      filterGroup: 'Dimension filters',
+      filterAll: 'All',
+      filterProvider: 'Provider',
+      filterModel: 'Model',
+      filterSession: 'Session',
+      filterClear: 'Clear filters',
+      filterActive: '{n} active',
       chartBar: 'Bar',
       chartLine: 'Line',
       chartPie: 'Pie',
@@ -672,10 +686,15 @@ window.__ModuleLoader__.load({
       }
       return out
     }
+    /** 第三十二轮：charts + dimensions 合并成 details，旧顺序里的这两个 id
+     *  一律折算成 details（保留用户原来的相对位置，不会被甩到最后）。 */
+    const LEGACY_MODULE_IDS = { charts: 'details', dimensions: 'details' }
     /** 模块顺序：缺省/非法 = 默认顺序；未知 id 丢弃、重复去重、缺失按缺省补齐（契约 §3.2）。 */
     const readOrder = () => {
       const raw = lsRead(LS_ORDER, null)
-      const source = Array.isArray(raw) ? raw.filter((id) => MODULE_IDS.includes(id)) : []
+      const source = Array.isArray(raw)
+        ? raw.map((id) => LEGACY_MODULE_IDS[id] ?? id).filter((id) => MODULE_IDS.includes(id))
+        : []
       const dedup = [...new Set(source)]
       return [...dedup, ...MODULE_IDS.filter((id) => !dedup.includes(id))]
     }
@@ -971,6 +990,26 @@ window.__ModuleLoader__.load({
       .uq-module-dragging { opacity: 0.45; }
       .uq-timebar { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
       .uq-timebar > .uq-tab { padding: 4px 10px; }
+      /* 第二十七轮：会话 / 供应商 / 模型三维筛选条（在时间筛选条下方）。
+         第三十轮：原生 select 换成自绘浮层——浮层与筛选框**同为 168px**，
+         超长项由省略号截断、title 悬浮给全名（原生 select 的浮层宽度改不动）。 */
+      .uq-filterbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+      .uq-filter { display: inline-flex; align-items: center; gap: 4px; }
+      .uq-filter-label { color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .uq-filter-control { position: relative; display: inline-flex; }
+      .uq-filter-select { width: 168px; display: inline-flex; align-items: center; justify-content: space-between; gap: 6px; cursor: pointer; text-align: left; }
+      .uq-filter-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .uq-filter-caret { flex: 0 0 auto; color: var(--dsw-alias-label-secondary); font-size: 10px; }
+      .uq-filter-backdrop { position: fixed; inset: 0; z-index: 20; }
+      .uq-filter-menu { position: absolute; top: calc(100% + 4px); left: 0; width: 168px; max-height: 260px; overflow-y: auto; z-index: 21;
+        padding: 4px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+      .uq-filter-option { display: block; width: 100%; padding: 4px 8px; border: none; border-radius: 4px; background: none;
+        color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .uq-filter-option:hover { background: var(--dsw-alias-bg-layer-2); }
+      .uq-filter-option-active { font-weight: 600; color: var(--dsw-alias-label-primary); }
+      /* 第三十二轮：合并后的「用量明细」内部三个分区（列表 / 图表 / 热力图）。 */
+      .uq-details-section + .uq-details-section { margin-top: 18px; }
       /* 第十轮：自定义起止输入框跟在按钮右侧，不再另起一行（窄屏仍由父级 flex-wrap 自然换行）。 */
       .uq-time-custom { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
       .uq-time-custom .uq-input { width: auto; }
@@ -996,7 +1035,10 @@ window.__ModuleLoader__.load({
       .uq-seg { display: inline-flex; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; overflow: hidden; margin-bottom: 8px; }
       .uq-seg > button { border: none; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; padding: 4px 10px; cursor: pointer; }
       .uq-seg > button + button { border-left: 1px solid var(--dsw-alias-border-l1); }
-      .uq-seg-on { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, transparent); color: var(--dsw-alias-brand-primary); font-weight: 600; }
+      /* 第三十三轮：分段控件的选中态原来只有单类名 uq-seg-on（特异性 0,1,0），
+         被 .uq-seg > button（0,1,1）的 background/color 覆盖，选中与未选中看起来一样。
+         这里把选择器提到 .uq-seg > button.uq-seg-on，热力图 日/周 与饼图维度都能看出选中。 */
+      .uq-seg > button.uq-seg-on { background: color-mix(in srgb, var(--dsw-alias-brand-primary) 20%, transparent); color: var(--dsw-alias-brand-primary); font-weight: 600; }
       .uq-subtotal > td { background: var(--dsw-alias-bg-layer-2); font-weight: 600; }
       /* 功能 7 分类色板：≥8 色、明暗两套；Page 探测主题 token 亮度后把 data-uq-theme
          写在 .uq-page 上，此处整组切换，图表一律 var(--uq-cat-N) 循环取色。 */
@@ -1208,6 +1250,56 @@ window.__ModuleLoader__.load({
         h('div', { className: 'uq-kv' },
           h('span', null, t('resetAt')),
           h('span', { title: apiTitle }, win.resetAt !== undefined ? `${fmtDateTime(win.resetAt)} (${timezone}) · ${resetSourceText}` : '—')))
+    }
+
+    /**
+     * 第二十七轮：单个维度筛选下拉（会话 / 供应商 / 模型共用）。
+     * 选项由 Host 按另外两维联动收窄后下发，「全部」永远排在最前。
+     * 第三十轮：原生 `<select>` 的下拉浮层宽度由浏览器决定（选项长就被撑宽），
+     * 改成自绘浮层——**浮层与筛选框同为 168px**，超长项省略号截断、悬浮给全名。
+     */
+    function FilterSelect({ t, label, value, onChange, options }) {
+      const [open, setOpen] = useState(false)
+      const list = Array.isArray(options) ? options : []
+      // 当前值不在候选里时仍然补一条，避免控件显示空白/自动跳到第一项。
+      const entries = value !== '' && !list.some((entry) => entry.value === value)
+        ? [{ value, label: value }, ...list]
+        : list
+      const items = [{ value: '', label: t('filterAll') }, ...entries]
+      const selected = items.find((entry) => entry.value === value)
+      const selectedLabel = selected === undefined ? t('filterAll') : selected.label
+      const pick = (next) => {
+        setOpen(false)
+        if (next !== value) onChange(next)
+      }
+      return h('div', { className: 'uq-filter' },
+        h('span', { className: 'uq-filter-label' }, label),
+        h('div', { className: 'uq-filter-control' },
+          h('button', {
+            className: 'uq-input uq-filter-select' + (open ? ' uq-filter-open' : ''),
+            type: 'button',
+            'aria-label': label,
+            'aria-haspopup': 'listbox',
+            'aria-expanded': open === true,
+            // 收起时只显示截断后的名字，完整名字挂 title 悬浮可见。
+            title: selectedLabel,
+            onClick: () => setOpen((prev) => !prev),
+            onKeyDown: (event) => { if (event.key === 'Escape') setOpen(false) },
+          },
+            h('span', { className: 'uq-filter-text' }, selectedLabel),
+            h('span', { className: 'uq-filter-caret', 'aria-hidden': true }, '▾')),
+          open && h('div', { className: 'uq-filter-backdrop', onClick: () => setOpen(false) }),
+          open && h('div', { className: 'uq-filter-menu', role: 'listbox', 'aria-label': label },
+            items.map((entry) => h('button', {
+              key: entry.value === '' ? '\u0000all' : entry.value,
+              type: 'button',
+              role: 'option',
+              'aria-selected': entry.value === value,
+              className: 'uq-filter-option' + (entry.value === value ? ' uq-filter-option-active' : ''),
+              title: entry.label,
+              onClick: () => pick(entry.value),
+              onKeyDown: (event) => { if (event.key === 'Escape') setOpen(false) },
+            }, entry.label)))))
     }
 
     /**
@@ -2686,7 +2778,7 @@ window.__ModuleLoader__.load({
      *  时间筛选相互独立，切换后由 Page 的 heatKey effect 立即重拉快照。
      *  打磨轮：自定义清空/非法时热力图按默认档「最近三个月」出图（按钮高亮与
      *  aria-pressed 都跟随生效档），自定义输入框保留以便继续修正，并给出回退提示。 */
-    function HeatRangeBar({ t, heat }) {
+    function HeatRangeBar({ t, heat, clampHint }) {
       if (heat === undefined || heat === null) return null
       const active = (id) => heat.preset === id
       return h('div', { className: 'uq-heat-range', role: 'group', 'aria-label': t('heatRangeLabel') },
@@ -2708,6 +2800,8 @@ window.__ModuleLoader__.load({
             className: 'uq-input', type: 'date', value: heat.to, 'aria-label': t('timeTo'),
             onChange: (event) => heat.setTo(event.target.value),
           }),
+          // 第三十三轮：区间超限的说明挪到「截至日期」输入框右侧（原来占标题行右侧）。
+          typeof clampHint === 'string' && clampHint !== '' && h('span', { className: 'uq-note uq-heat-clamped' }, clampHint),
           h('span', { className: 'uq-dim uq-heat-range-hint' }, t('heatRangeHint')),
           heat.fallback && h('span', { className: 'uq-heat-range-hint uq-note' }, t('heatFallbackHint')),
           heat.error && h('span', { className: 'uq-time-error uq-heat-range-hint' }, t('heatRangeInvalid'))))
@@ -2848,10 +2942,9 @@ window.__ModuleLoader__.load({
               className: grain === option.id ? 'uq-seg-on' : '',
               'aria-pressed': grain === option.id,
               onClick: () => { if (typeof onGrainChange === 'function') onGrainChange(option.id) },
-            }, t(option.key)))),
-          cells.clamped && h('p', { className: 'uq-note uq-heat-clamped' }, t('heatClampedHint'))),
+            }, t(option.key))))),
         staleHint !== null && h('p', { className: 'uq-note uq-heat-stale' }, staleHint),
-        h(HeatRangeBar, { t, heat }),
+        h(HeatRangeBar, { t, heat, clampHint: cells.clamped ? t('heatClampedHint') : '' }),
         heatLegend(t, cells.bounds),
         days.length === 0
           ? h('p', { className: 'uq-note' }, t('heatEmpty'))
@@ -2918,7 +3011,7 @@ window.__ModuleLoader__.load({
     /** 图表区模块：页签切换三种手写 SVG 图表，数据与聚合表同源（契约 §2.2）；
      * 第五轮柱状图按当日模型占比堆叠（图例与折线图共用 hidden 状态），
      * 热力图区块常驻页签之下，范围由 heat（独立的 heat 选择）决定。 */
-    function ChartsPanel({ t, snap, chart, setChart, pieDim, setPieDim, drill, setDrill, hidden, onToggleModel, onSoloModel, heat, onPickDay, heatCache, heatGrain, onGrainChange, onPickWeek }) {
+    function ChartsPanel({ t, snap, chart, setChart, pieDim, setPieDim, drill, setDrill, hidden, onToggleModel, onSoloModel }) {
       const days = useMemo(
         () => [...(snap.dimensions?.day ?? [])].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
         [snap],
@@ -2944,10 +3037,6 @@ window.__ModuleLoader__.load({
           t, rows: pieRows, drill, canDrill: drill === null, onDrill: setDrill,
           label: t('moduleCharts') + ' · ' + t('chartPie'),
           labelOf: (row) => (pieDim === 'provider' ? providerLabelOf(t, row.label) : row.label),
-        }),
-        h(HeatmapSvg, {
-          t, entries: snap.heatmap ?? [], heatWindow: snap.heatmapWindow, heat, onPickDay, heatCache,
-          grain: heatGrain, onGrainChange, onPickWeek,
         }))
     }
 
@@ -3542,7 +3631,7 @@ window.__ModuleLoader__.load({
         recentShownRef.current = count
         setRecentLoading(true)
         setRecentError('')
-        loadRecent(rangeRef.current, count)
+        loadRecent(rangeRef.current, count, filtersRef.current)
           .then((data) => {
             setRecentRows(Array.isArray(data?.rows) ? data.rows : [])
             setRecentTotal(Number.isFinite(data?.total) ? data.total : 0)
@@ -3568,7 +3657,7 @@ window.__ModuleLoader__.load({
         const tick = async () => {
           try {
             // 最近明细已改走 /recent，快照里只要 1 行占位即可（省下 ~21 KB/次）。
-            const snapshot = await loadSnapshot(rangeRef.current, heatRangeRef.current, 1)
+            const snapshot = await loadSnapshot(rangeRef.current, heatRangeRef.current, 1, filtersRef.current)
             if (alive) {
               // 先并入日级缓存再落地快照：HeatmapSvg 同一次渲染就能看到新覆盖。
               heatCacheMerge(heatCacheRef.current, snapshot?.heatmap, snapshot?.heatmapWindow)
@@ -3652,6 +3741,17 @@ window.__ModuleLoader__.load({
       /** 刷新轮次通过 ref 读取最新区间，避免闭包捕获旧值。 */
       const rangeRef = useRef(null)
       rangeRef.current = rangeInfo.error ? null : rangeInfo.range
+
+      /**
+       * 第二十七轮：会话 / 供应商 / 模型三维筛选（单值，'' = 全部），与时间区间一起下发。
+       * 选项来自快照的 `filters.facets`（服务端已按另外两维联动收窄）；仅在内存里保存。
+       */
+      const [filterProvider, setFilterProvider] = useState('')
+      const [filterModel, setFilterModel] = useState('')
+      const [filterSession, setFilterSession] = useState('')
+      const filtersRef = useRef({ provider: '', model: '', session: '' })
+      filtersRef.current = { provider: filterProvider, model: filterModel, session: filterSession }
+      const filterKey = `${filterProvider}\u0001${filterModel}\u0001${filterSession}`
 
       const selectPreset = useCallback((preset) => {
         if (preset === 'custom') {
@@ -3789,10 +3889,19 @@ window.__ModuleLoader__.load({
         void tickRef.current()
       }, [heatKey])
 
-      /** 最近明细：首次挂载与时间区间变化时，按当前已显示条数重拉一次。 */
+      /** 最近明细：首次挂载、时间区间或三维筛选变化时，按当前已显示条数重拉一次。 */
       useEffect(() => {
         void fetchRecent(recentShownRef.current)
-      }, [fetchRecent, rangeKey])
+      }, [fetchRecent, rangeKey, filterKey])
+
+      /** 第二十七轮：三维筛选变化 → 立即重拉快照（与切时间区间同一条路径）。 */
+      const lastFilterKey = useRef(null)
+      useEffect(() => {
+        if (lastFilterKey.current === null) { lastFilterKey.current = filterKey; return }
+        if (lastFilterKey.current === filterKey) return
+        lastFilterKey.current = filterKey
+        void tickRef.current()
+      }, [filterKey])
 
       const handleDragStart = useCallback((event, id) => {
         event.stopPropagation()
@@ -3880,7 +3989,7 @@ window.__ModuleLoader__.load({
       const hasOther = rows.some((row) => row.label === OTHER_PROVIDER_LABEL) || (snap.dimensions.provider ?? []).some((row) => row.label === OTHER_PROVIDER_LABEL)
 
       const moduleTitles = {
-        quota: t('quotaTitle'), charts: t('moduleCharts'), dimensions: t('dimTitle'),
+        quota: t('quotaTitle'), details: t('moduleDetails'),
         recent: t('recentTitle'),
       }
       /** 功能 6/7 区间联动：选中区间（非「全部」）时前两张卡取 kpi.range 口径
@@ -3888,6 +3997,8 @@ window.__ModuleLoader__.load({
        * 刷新落地前的一瞬）维持今日口径。切换即时生效：rangeKey effect 立即触发
        * 一轮刷新，不等用户手动刷新（契约 §6.2）。 */
       const activeRange = rangeInfo.error ? null : rangeInfo.range
+      /** 第二十七轮：当前生效的三维筛选（用于「清除筛选」按钮与计数提示）。 */
+      const activeFilters = [filterProvider, filterModel, filterSession].filter((value) => value !== '')
       const rangeKpi = activeRange !== null ? snap.kpi.range : null
       const rangeBucket = rangeKpi ?? snap.kpi.today
       const rangeRate = rangeKpi !== null && typeof rangeKpi.hitRate === 'number' ? rangeKpi.hitRate : undefined
@@ -3906,8 +4017,9 @@ window.__ModuleLoader__.load({
         setFrom: (value) => setHeatDate('from', value),
         setTo: (value) => setHeatDate('to', value),
       }
-      /** 四个模块的内容体（契约 §0.1）；渲染顺序由 order 决定，与折叠状态正交。
-       *  会话树已并入 dimensions 的第六个标签（tree），不再是独立模块。 */
+      /** 模块的内容体；渲染顺序由 order 决定，与折叠状态正交。
+       *  第三十二轮：原「用量图表」与「聚合维度」合并为**用量明细**，自上而下是
+       *  聚合列表 → 图表 → 热力图；会话树仍是聚合列表的最后一个标签。 */
       const moduleBodies = {
         quota: h(QuotaPanel, {
           t, quota, cfg,
@@ -3919,29 +4031,36 @@ window.__ModuleLoader__.load({
           onRemoveProvider: removeProviderCard,
           onRestoreProvider: restoreProviderCard,
         }),
-        charts: h(ChartsPanel, {
-          t, snap, chart, setChart,
-          pieDim, setPieDim, drill, setDrill, hidden: hiddenModels, onToggleModel: toggleHiddenModel, onSoloModel: soloHiddenModel,
-          heat: heatCtl, onPickDay: selectHeatDay, heatCache: heatCacheRef.current,
-          heatGrain, onGrainChange: changeHeatGrain, onPickWeek: selectHeatWeek,
-        }),
-        dimensions: h('div', null,
-          // 第十七轮：这条用法提示从表格上方挪到「筛选条件」（维度切换）上方，
-          // 并给会话树用对应措辞（它展开的是子对话，不是模型明细）。
-          h('p', { className: 'uq-note uq-dim-hint' },
-            dim === 'tree' ? t('expandHintTree') : t('expandHint'),
-            dim !== 'tree' && hasOther ? ' ' + t('otherProviderHint') : ''),
-          h('div', { className: 'uq-tabs' },
-            DIM_TABS.map((tab) => h('button', {
-              key: tab.id,
-              className: 'uq-tab' + (dim === tab.id ? ' uq-tab-active' : ''),
-              onClick: () => setDim(tab.id),
-            }, t(tab.key)))),
-          dim === 'tree'
-            ? h(SessionTreePanel, { t, snap, expanded: treeExpanded, toggleExpand: toggleTreeExpand, sessionNav })
-            : rows.length === 0
-              ? h('p', { className: 'uq-note' }, t('empty'))
-              : h(DimTable, { t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand })),
+        details: h('div', null,
+          // ① 聚合列表（维度切换 + 表格/会话树）
+          h('div', { className: 'uq-details-section' },
+            h('p', { className: 'uq-note uq-dim-hint' },
+              dim === 'tree' ? t('expandHintTree') : t('expandHint'),
+              dim !== 'tree' && hasOther ? ' ' + t('otherProviderHint') : ''),
+            h('div', { className: 'uq-tabs' },
+              DIM_TABS.map((tab) => h('button', {
+                key: tab.id,
+                className: 'uq-tab' + (dim === tab.id ? ' uq-tab-active' : ''),
+                onClick: () => setDim(tab.id),
+              }, t(tab.key)))),
+            dim === 'tree'
+              ? h(SessionTreePanel, { t, snap, expanded: treeExpanded, toggleExpand: toggleTreeExpand, sessionNav })
+              : rows.length === 0
+                ? h('p', { className: 'uq-note' }, t('empty'))
+                : h(DimTable, { t, dim, rows, sessionStats, sessionNav, sort, setSort, expanded, toggleExpand })),
+          // ② 图表（柱状 / 折线 / 饼图）
+          h('div', { className: 'uq-details-section' },
+            h(ChartsPanel, {
+              t, snap, chart, setChart,
+              pieDim, setPieDim, drill, setDrill, hidden: hiddenModels,
+              onToggleModel: toggleHiddenModel, onSoloModel: soloHiddenModel,
+            })),
+          // ③ 热力图（自带范围条与图例）
+          h('div', { className: 'uq-details-section' },
+            h(HeatmapSvg, {
+              t, entries: snap.heatmap ?? [], heatWindow: snap.heatmapWindow, heat: heatCtl, onPickDay: selectHeatDay,
+              heatCache: heatCacheRef.current, grain: heatGrain, onGrainChange: changeHeatGrain, onPickWeek: selectHeatWeek,
+            }))),
         recent: h(RecentTable, {
           t,
           rows: recentRows,
@@ -4006,6 +4125,41 @@ window.__ModuleLoader__.load({
               }),
               h('span', { className: 'uq-dim' }, t('timeCustomHint')),
               rangeInfo.error && h('span', { className: 'uq-time-error' }, t('timeInvalid')))),
+
+          /**
+           * 第二十七轮：会话 / 供应商 / 模型三维筛选。选项来自 Host 下发的
+           * `filters.facets`——每一维的候选已按另外两维收窄，所以三个下拉天然联动。
+           */
+          h('div', { className: 'uq-filterbar', role: 'group', 'aria-label': t('filterGroup') },
+            // 必须用 h(Component) 而不是直接调用函数：直接调用会把 FilterSelect 的
+            // useState 记到 Page 的 hook 链上，而 Page 在 snap 未加载时会提前 return，
+            // 两轮渲染的 hook 数量不同 → React 抛「Rendered more hooks than during the
+            // previous render」，整块面板白屏。
+            h(FilterSelect, {
+              key: 'filter-provider',
+              t, label: t('filterProvider'), value: filterProvider, onChange: setFilterProvider,
+              options: (snap?.filters?.facets?.providers ?? []).map((id) => ({ value: id, label: id })),
+            }),
+            h(FilterSelect, {
+              key: 'filter-model',
+              t, label: t('filterModel'), value: filterModel, onChange: setFilterModel,
+              options: (snap?.filters?.facets?.models ?? []).map((id) => ({ value: id, label: id })),
+            }),
+            h(FilterSelect, {
+              key: 'filter-session',
+              t, label: t('filterSession'), value: filterSession, onChange: setFilterSession,
+              options: (snap?.filters?.facets?.sessions ?? []).map((entry) => ({
+                value: entry.id,
+                // 会话标题可能为空（老账本没记标题），退回 id 前 8 位。
+                label: entry.title !== '' ? entry.title : entry.id.slice(0, 8),
+              })),
+            }),
+            activeFilters.length > 0 && h('button', {
+              className: 'uq-link-btn',
+              onClick: () => { setFilterProvider(''); setFilterModel(''); setFilterSession('') },
+            }, t('filterClear')),
+            activeFilters.length > 0 && h('span', { className: 'uq-dim' },
+              t('filterActive', { n: fmt(activeFilters.length) }))),
 
           h('div', { className: 'uq-cards' },
             h(KpiCard, {
@@ -4118,7 +4272,14 @@ window.__ModuleLoader__.load({
         /** 快照请求（第六轮）：range → from/to（顶部时间筛选，作用于 KPI/聚合表/
          *  会话树/最近请求），heatRange → hfrom/hto（热力图独立窗口，Host 只影响
          *  heatmap/heatmapWindow）。两者都缺省时不带查询串。 */
-        const loadSnapshot = async (range, heatRange, recentAsk) => {
+        /** 第二十七轮：三维筛选统一拼进查询串（空值不发，Host 侧等价于「全部」）。 */
+        const appendFilters = (params, filters) => {
+          if (filters === null || filters === undefined) return
+          if (typeof filters.provider === 'string' && filters.provider !== '') params.set('provider', filters.provider)
+          if (typeof filters.model === 'string' && filters.model !== '') params.set('model', filters.model)
+          if (typeof filters.session === 'string' && filters.session !== '') params.set('session', filters.session)
+        }
+        const loadSnapshot = async (range, heatRange, recentAsk, filters) => {
           const params = new URLSearchParams()
           if (range !== null && range !== undefined) {
             if (range.from !== undefined) params.set('from', String(range.from))
@@ -4128,6 +4289,7 @@ window.__ModuleLoader__.load({
             if (heatRange.from !== undefined) params.set('hfrom', String(heatRange.from))
             if (heatRange.to !== undefined) params.set('hto', String(heatRange.to))
           }
+          appendFilters(params, filters)
           // 只按当前档位要这么多行：选「全量」时不再让快照捎带 100 行。
           if (Number.isSafeInteger(recentAsk) && recentAsk > 0) params.set('rlimit', String(recentAsk))
           const qs = params.toString()
@@ -4137,12 +4299,13 @@ window.__ModuleLoader__.load({
           return response.json()
         }
         /** 最近明细：按已显示条数取最新 N 行（`/recent?rlimit=N`）。 */
-        const loadRecent = async (range, limit) => {
+        const loadRecent = async (range, limit, filters) => {
           const params = new URLSearchParams()
           if (range !== null && range !== undefined) {
             if (range.from !== undefined) params.set('from', String(range.from))
             if (range.to !== undefined) params.set('to', String(range.to))
           }
+          appendFilters(params, filters)
           if (Number.isSafeInteger(limit) && limit > 0) params.set('rlimit', String(limit))
           const qs = params.toString()
           const url = qs === '' ? RECENT_URL : RECENT_URL + '?' + qs

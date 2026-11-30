@@ -876,10 +876,12 @@ export async function apply(ctx, config) {
    * request. Zero days are left to the client to pad (the window metadata
    * tells it exactly which days to pad).
    */
-  const buildHeatmap = (now, range, heatmapWindow = heatmapWindowOf(now, range)) => {
+  const buildHeatmap = (now, range, heatmapWindow = heatmapWindowOf(now, range), match = true) => {
     const days = new Map()
     for (const line of lines) {
       if (line.time < heatmapWindow.from || line.time >= heatmapWindow.to) continue
+      // 第二十七轮：热力图与其它模块共用「会话 / 供应商 / 模型」筛选。
+      if (match !== true && !match(line)) continue
       const key = dayKey(line.time)
       let day = days.get(key)
       if (day === undefined) { day = { d: key, tokens: 0, requests: 0, cacheRead: 0 }; days.set(key, day) }
@@ -891,19 +893,79 @@ export async function apply(ctx, config) {
   }
 
   /**
+   * 第二十七轮：Token 用量统计的「会话 / 供应商 / 模型」三维筛选。
+   * 都是单值（空串 = 全部），由 `/snapshot` 的 `session` / `provider` / `model` 查询参数传入。
+   * 三者的选项列表**互相联动**：某一维的选项 = 在时间区间 + 另外两维筛选下仍然出现的取值。
+   */
+  const parseFilters = (request) => {
+    let url
+    try {
+      url = new URL(request?.url ?? '', 'http://localhost')
+    } catch {
+      return { provider: '', model: '', session: '' }
+    }
+    const pick = (name) => {
+      const value = url.searchParams.get(name)
+      return typeof value === 'string' ? value.trim().slice(0, 200) : ''
+    }
+    return { provider: pick('provider'), model: pick('model'), session: pick('session') }
+  }
+
+  /** 单行是否命中三维筛选（空串表示该维不筛）。 */
+  const filterMatchOf = (filters) => (line) => {
+    if (filters.provider !== '' && displayProvider(line) !== filters.provider) return false
+    if (filters.model !== '' && (line.model ?? '') !== filters.model) return false
+    if (filters.session !== '' && line.sessionId !== filters.session) return false
+    return true
+  }
+
+  /**
+   * 联动选项：一次遍历同时取三组候选值，每维**忽略自身的筛选**、只看另外两维
+   * （这样下拉里才有「换成别的」的余地）。`baseLines` 已按时间区间收窄。
+   */
+  const buildFilterFacets = (baseLines, filters) => {
+    const providers = new Set()
+    const models = new Set()
+    const sessionIds = new Set()
+    for (const line of baseLines) {
+      const provider = displayProvider(line)
+      const model = line.model ?? ''
+      const matchesProvider = filters.provider === '' || provider === filters.provider
+      const matchesModel = filters.model === '' || model === filters.model
+      const matchesSession = filters.session === '' || line.sessionId === filters.session
+      // 每一维都忽略「自己」的选中值，只受另外两维约束。
+      if (matchesModel && matchesSession) providers.add(provider)
+      if (matchesProvider && matchesSession) models.add(model)
+      if (matchesProvider && matchesModel) sessionIds.add(line.sessionId)
+    }
+    return { providers, models, sessionIds }
+  }
+
+  /** 下拉选项：稳定排序，并保证「当前选中值」始终在列表里（哪怕它已经没有数据）。 */
+  const facetListOf = (values, selected) => {
+    const list = [...values].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    if (selected !== '' && !list.includes(selected)) list.unshift(selected)
+    return list
+  }
+
+  /**
    * @param {{from?: number, to?: number, hfrom?: number, hto?: number}} range
    * @param {number} recentLimit how many newest request rows to embed; the
    *   periodic snapshot passes RECENT_SNAPSHOT_MAX, the on-demand /recent route
    *   passes Infinity to return the whole range.
    */
-  const buildSnapshot = (range, recentLimit = RECENT_SNAPSHOT_MAX) => {
+  const buildSnapshot = (range, recentLimit = RECENT_SNAPSHOT_MAX, filters = { provider: '', model: '', session: '' }) => {
     const now = Date.now()
     const from = range?.from
     const to = range?.to
     const ranged = from !== undefined || to !== undefined
-    const scopeLines = ranged
+    const match = filterMatchOf(filters)
+    const rangeLines = ranged
       ? lines.filter((line) => (from === undefined || line.time >= from) && (to === undefined || line.time < to))
       : lines
+    const scopeLines = filters.provider === '' && filters.model === '' && filters.session === ''
+      ? rangeLines
+      : rangeLines.filter(match)
     const { kpiToday, kpiTotal, dimensions } = aggregate(scopeLines)
     // Range mode only (unchanged: null when unbounded), with the total-token
     // volume and the README hit rate beside the raw bucket fields.
@@ -960,6 +1022,16 @@ export async function apply(ctx, config) {
     // (kpi/dimensions/recent/counts/sessionTree) is scoped by from/to only.
     const heatRange = heatRangeOf(range) ?? range
     const heatmapWindow = heatmapWindowOf(now, heatRange)
+    // 第二十七轮：三维筛选的联动候选项。时间区间用「快照区间」（不含热力图自己的窗口）。
+    const facetSets = buildFilterFacets(rangeLines, filters)
+    const facets = {
+      providers: facetListOf(facetSets.providers, filters.provider),
+      models: facetListOf(facetSets.models, filters.model),
+      sessions: facetListOf(facetSets.sessionIds, filters.session).map((id) => ({
+        id,
+        title: sessions.get(id)?.title ?? '',
+      })),
+    }
     return {
       generatedAt: now,
       timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -967,13 +1039,20 @@ export async function apply(ctx, config) {
       counts: { lines: scopeLines.length, sessions: sessions.size, firstTime, lastTime },
       providers: (ctx.get('llm')?.listProviders?.() ?? []).map((p) => ({ id: p.id, name: p.name })),
       kpi: { today: kpiToday, total: kpiTotal, range: kpiRange },
-      heatmap: buildHeatmap(now, heatRange, heatmapWindow),
+      heatmap: buildHeatmap(now, heatRange, heatmapWindow, match),
       heatmapWindow,
       pressure,
       dimensions,
       recent,
       sessionTree: buildSessionTree(scopeLines),
       sessions: [...sessions.values()].map((meta) => serializeSession(meta, stepCounts.get(meta.id))),
+      // 第二十七轮：三维筛选的当前值 + 联动候选项（已按另外两维收窄）。
+      filters: {
+        provider: filters.provider,
+        model: filters.model,
+        session: filters.session,
+        facets: facets,
+      },
       warnings: warnings.slice(),
     }
   }
@@ -1514,7 +1593,8 @@ export async function apply(ctx, config) {
     scope.effect(() => server.register({
       kind: 'exact',
       path: SNAPSHOT_PATH,
-      resource: async (request) => Response.json(buildSnapshot(parseRange(request), parseRecentLimit(request))),
+      // 第二十七轮：三维筛选随查询参数一起进来（provider / model / session）。
+      resource: async (request) => Response.json(buildSnapshot(parseRange(request), parseRecentLimit(request), parseFilters(request))),
     }), 'usage-quota: snapshot route')
     // 「全量」最近请求明细：只在这一档被选中时按需拉取一次，不参与每 3 秒的轮询。
     // 返回 rows + total，客户端据此提示「共 N 条」并分批渲染。
@@ -1524,7 +1604,7 @@ export async function apply(ctx, config) {
       resource: async (request) => {
         // 第十三轮：按 rlimit 只回最新的 N 条（原先固定回全量，配合「再展示 N 条」会每次
         // 拖整段区间 —— 实测 6k+ 行约 1.3 MB）。total 仍是该区间的总行数，供「共 N 条」显示。
-        const snapshot = buildSnapshot(parseRange(request), parseRecentLimit(request, RECENT_ROUTE_MAX))
+        const snapshot = buildSnapshot(parseRange(request), parseRecentLimit(request, RECENT_ROUTE_MAX), parseFilters(request))
         return Response.json({ rows: snapshot.recent, total: snapshot.counts.lines })
       },
     }), 'usage-quota: recent route')
