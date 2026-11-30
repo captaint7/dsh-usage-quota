@@ -291,6 +291,16 @@ console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAI
     fixed5h?.resetAt === anchor + FIVE_HOURS_MS && fixed5h?.resetSource === 'manual', JSON.stringify(fixed5h?.resetAt))
   check('DEF-2: month window of the same provider still measures the calendar month (localTokens=12000)',
     windowOf('fixedP', 'month')?.localTokens === 12000, JSON.stringify(windowOf('fixedP', 'month')))
+  // 第二十二轮：窗口带「按模型」的本机明细（用量 / 请求数 / 缓存率），供悬浮提示展示。
+  check('index t22: quota windows expose per-model local usage (tokens, requests, cache rate)',
+    Array.isArray(fixed5h?.localModels) && fixed5h.localModels.length === 1
+    && fixed5h.localModels[0].model === 'fp-m' && fixed5h.localModels[0].tokens === 7000
+    && fixed5h.localModels[0].requests === 1
+    // fixture 里 cacheRead=0、input>0 → 缓存率是 0（不是 undefined）
+    && fixed5h.localModels[0].cacheRate === 0
+    // 月窗口跨两个小时的同一模型：合并成一个桶（5000 + 7000）
+    && windowOf('fixedP', 'month')?.localModels?.[0]?.tokens === 12000,
+    JSON.stringify({ fiveHour: fixed5h?.localModels, month: windowOf('fixedP', 'month')?.localModels }))
   const handlerQ = capturedQ.command.handler
   const monthText = await handlerQ({ rawInput: 'month', signal: AbortSignal.timeout(1000) })
   const allText = await handlerQ({ rawInput: 'all', signal: AbortSignal.timeout(1000) })
@@ -590,6 +600,51 @@ check('index t15: official quota entries record the upstream URL and forward it 
   // 卡片级来源标也要能拿到地址
   && indexSrc.includes('url: official[id].url'))
 check('index: /usage dead empty-scope branch removed', !indexSrc.includes("scope === ''"))
+// 第二十三轮：官方窗口的本机明细要按「官方当前周期」统计（不是滚动窗口）。
+{
+  // 从 index.js 里切出纯函数源码（与客户端用的 r5ArrowDecl 同思路，这里只针对 indexSrc）。
+  const sliceDecl = (marker) => {
+    const start = indexSrc.indexOf(marker)
+    if (start < 0) return ''
+    let depth = 0
+    for (let index = indexSrc.indexOf('{', start); index < indexSrc.length; index += 1) {
+      if (indexSrc[index] === '{') depth += 1
+      else if (indexSrc[index] === '}') {
+        depth -= 1
+        if (depth === 0) return indexSrc.slice(start, index + 1)
+      }
+    }
+    return ''
+  }
+  const periodSrc = sliceDecl('const officialPeriodOf = (windowId, resetAt, now) => {')
+  let period = {}
+  let periodError = ''
+  const nowP = 1795000000000
+  try {
+    const officialPeriodOf = new Function('Number', 'Date', 'FIVE_HOURS', 'SEVEN_DAYS',
+      periodSrc + '\nreturn officialPeriodOf')(Number, Date, 5 * 3600e3, 7 * 86400e3)
+    period = {
+      // 下一次重置在 2 小时后 → 当前周期 = [重置-5h, now) = 3 小时前起
+      future: officialPeriodOf('5h', nowP + 2 * 3600e3, nowP),
+      // 重置时刻已过去 1 小时 → 周期滚到 [重置, now)
+      past: officialPeriodOf('5h', nowP - 1 * 3600e3, nowP),
+      // 官方没给重置时刻 → 返回 undefined，走原逻辑
+      missing: officialPeriodOf('5h', undefined, nowP),
+      weekly: officialPeriodOf('7d', nowP + 2 * 86400e3, nowP),
+    }
+  } catch (error) {
+    periodError = String(error?.message ?? error)
+  }
+  check('index t23: official windows scope the local breakdown to the official period (not the rolling span)',
+    periodError === ''
+    && period.future.start === nowP - 3 * 3600e3 && period.future.end === nowP
+    && period.past.start === nowP - 3600e3 && period.past.end === nowP
+    && period.missing === undefined
+    && period.weekly.start === nowP - 5 * 86400e3 && period.weekly.end === nowP
+    && /const period = officialPeriodOf\(windowId, official\.resetAt, now\)/.test(indexSrc)
+    && /base\.localTokens = scoped\.tokens/.test(indexSrc),
+    periodError !== '' ? periodError : JSON.stringify(period))
+}
 check('index: backfill lower bound tracks on-disk coverage only (DEF-1)',
   indexSrc.includes('ledgerLastSeq'))
 check('DEF-7: first quota open returns local shell without awaiting upstream',
@@ -2057,6 +2112,46 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       JSON.stringify({ defaultOrder, byNameAsc, byNameDesc, byTotalDesc, expandedOrder }))
   }
 
+  // 第十九轮：配额窗口里的 token 用 K/M/B 紧凑显示，精确值在悬浮提示里。
+  {
+    const since = 1795000000000
+    r5State.quotaCards = [{
+      id: 'kimi-coding', displayName: 'Kimi for Coding',
+      official: { status: 'none' },
+      windows: [{
+        id: '7d', windowKind: 'rolling', limitSource: 'manual',
+        limitTokens: 5000000, remainingTokens: 3765433,
+        localTokens: 1234567, localRequests: 7, localSince: since,
+        localModels: [
+          { model: 'model-a', tokens: 1234000, requests: 6, cacheRate: 0.923 },
+          { model: 'model-b', tokens: 567, requests: 1 },
+        ],
+        resetSource: 'none',
+      }],
+    }]
+    const tree = await r5Mount(r5Fixture())
+    const texts = r5All(tree).map((node) => r5Text(node)).join('\n')
+    const titled = r5All(tree).filter((node) => typeof node.props?.title === 'string')
+      .map((node) => node.props.title)
+    const hasTitle = (needle) => titled.some((title) => title.includes(needle))
+    check('client t19: quota window tokens are K/M/B compact with the exact value on hover',
+      // 紧凑显示：1,234,567 → 1.2M；5,000,000 → 5M；3,765,433 → 3.8M
+      texts.includes('1.2M') && texts.includes('5M') && texts.includes('3.8M')
+      // 不能再出现全量千分位数字
+      && !texts.includes('1,234,567') && !texts.includes('3,765,433')
+      // 悬浮提示里给出精确数与请求数，且**一个数据一行**（\n 分段）
+      && titled.some((title) => title.includes('1,234,567') && title.includes('\n'))
+      && hasTitle('1,234,567') && hasTitle('5,000,000') && hasTitle('3,765,433')
+      // 起始统计时间带时:分（第二十四轮），不是只有日期
+      && titled.some((title) => /自 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 起累计/.test(title))
+      // 第二十二轮：按模型明细（用量 / 请求数 / 缓存率）
+      && hasTitle('Token 总数：1.2M') && hasTitle('请求总数：7 次') && hasTitle('按模型：')
+      && hasTitle('model-a · 1.2M · 6 次请求 · 缓存 92.3%')
+      && hasTitle('model-b · 567 · 1 次请求 · 缓存 —'),
+      JSON.stringify({ hasCompact: texts.includes('1.2M'), hasExactInText: texts.includes('1,234,567'), titles: titled.filter((title) => title.includes('1,234,567') || title.includes('3,765,433')) }))
+    r5State.quotaCards = null
+  }
+
   // 第十七轮：聚合维度的用法提示移到「筛选条件」（维度切换）上方，会话树用对应措辞。
   {
     // 页面上有多处 .uq-tabs（时间筛选也有），这里只认「含按天等维度按钮」的那个。
@@ -2096,10 +2191,17 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
 
   // 第十八轮：展开箭头换成内联 SVG 折角（原 ▾/▸ 文本字形）。
   {
-    const chevrons = (view) => r5All(view)
-      .filter((node) => node.tag === 'svg' && String(node.props?.className ?? '').includes('uq-chevron'))
+    // 只统计表格行里的折角；模块标题栏的折叠按钮也用同一套折角（第二十五轮），
+    // 两者分开断言，避免互相污染计数。
+    const chevronsIn = (node) => r5All(node)
+      .filter((child) => child.tag === 'svg' && String(child.props?.className ?? '').includes('uq-chevron'))
+    const chevrons = (view) => r5ByTag(view, 'tr').flatMap((row) => chevronsIn(row))
     const openChevrons = (view) => chevrons(view)
       .filter((node) => String(node.props.className).includes('uq-chevron-open'))
+    // 模块标题栏：每个 .uq-collapse-btn 里都是一个同款折角，收起时没有 -open
+    const moduleCarets = (view) => r5All(view)
+      .filter((node) => String(node.props?.className ?? '') === 'uq-collapse-btn')
+      .map((button) => ({ expanded: String(button.props['aria-expanded']), icon: chevronsIn(button) }))
     const dots = (view) => r5All(view)
       .filter((node) => String(node.props?.className ?? '') === 'uq-expand-dot')
     const fillerRowsOf = (view) => r5All(view)
@@ -2129,6 +2231,41 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
       && r5All(view).filter((node) => String(node.props?.className ?? '').startsWith('uq-expand'))
         .every((node) => node.props['aria-hidden'] === true),
       JSON.stringify({ closedCount, closedOpenCount, afterExpandOpen, dotCount, fillerHasChevron }))
+  }
+
+  // 第二十五轮：模块标题栏的展开/收起箭头与表格行用同一套 SVG 折角。
+  {
+    const chevronsIn = (node) => r5All(node)
+      .filter((child) => child.tag === 'svg' && String(child.props?.className ?? '').includes('uq-chevron'))
+    const caretButtons = (view) => r5All(view)
+      .filter((node) => String(node.props?.className ?? '') === 'uq-collapse-btn')
+    const stateOf = (view) => caretButtons(view).map((button) => ({
+      expanded: button.props['aria-expanded'] === true,
+      icons: chevronsIn(button),
+    }))
+
+    let view = await r5Mount(r5Fixture())
+    const initial = stateOf(view)
+    // 点第一个模块的折叠按钮 → 收起，折角不再旋转
+    const moduleTitle = r5Text(r5All(view).find((node) => String(node.props?.className ?? '') === 'uq-section-title'))
+    r5Click(caretButtons(view)[0])
+    view = await r5Settle(r5Page, r5Props)
+    const afterCollapse = stateOf(view)
+
+    check('client t25: module header carets reuse the same SVG chevron (rotates when expanded)',
+      initial.length > 0
+      // 每个模块标题都有且仅有一个折角（不再是 ▾/▸ 文本字形）
+      && initial.every((entry) => entry.icons.length === 1)
+      // 展开态带 uq-chevron-open，收起态没有
+      && initial.every((entry) => entry.expanded === entry.icons[0].props.className.includes('uq-chevron-open'))
+      && afterCollapse.some((entry) => entry.expanded === false && !entry.icons[0].props.className.includes('uq-chevron-open'))
+      // 仍是同一套图形与类名
+      && initial[0].icons[0].props.viewBox === '0 0 24 24'
+      && r5All(view).filter((node) => String(node.props?.className ?? '').startsWith('uq-expand'))
+        .every((node) => node.props['aria-hidden'] === true)
+      // 旧的字形字符已彻底移除
+      && !clientSrc.includes("collapsed ? '▸' : '▾'"),
+      JSON.stringify({ moduleTitle, before: initial.length, after: afterCollapse.slice(0, 2) }))
   }
 
   // 第十五轮：官方数据悬浮显示对应接口地址。
@@ -2306,7 +2443,12 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     && clientSrc.includes("className: 'uq-tip-title'")
     && clientSrc.includes("className: 'uq-tip-row'")
     && /\.uq-tip \{[^}]*pointer-events: none/.test(clientSrc)
-    && /\.uq-tip-row \{[^}]*grid-template-columns: minmax\(0, 1fr\) auto/.test(clientSrc)
+    // 第二十轮：整张浮层共用一张 grid（行用 display:contents 让两个 span 参与同一列宽），
+    // 否则每行各成一张 grid，数值左边缘参差不齐。
+    && /\.uq-tip \{[^}]*display: grid; grid-template-columns: minmax\(0, max-content\) auto/.test(clientSrc)
+    && /\.uq-tip-row \{ display: contents/.test(clientSrc)
+    // 第二十一轮：浮层只画换算值，精确值不再以行内小字出现
+    && !clientSrc.includes('uq-tip-exact')
     && /\.uq-page\[data-uq-theme='dark'\] \.uq-tip \{[^}]*background/.test(clientSrc)
     && r6TipHosts === 4
     && !clientSrc.includes("h('title'")
@@ -2347,7 +2489,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     check('client r6: tooltip follows the pointer and clamps inside the chart container',
       placementError === '' && fits
       // show() 必须真的把「估宽/估高」交给定位函数，否则真实浏览器里仍会越界。
-      && /const size = tipSizeOf\(rowCount\)/.test(clientSrc)
+      && /const size = tipSizeOf\(rows\)/.test(clientSrc)
       && placed[0].left === 24 && placed[0].top === 24
       && placed[1].left === 176 && placed[1].top === 196
       && placed[2].left === 8 && placed[2].top === 8
@@ -2358,7 +2500,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
   // ⑤ 打磨轮：浮层极高时按容器夹取高度（10+ 模型的多行提示也不越界）
   {
     const placementSrc = r5ArrowDecl('const tipPlacementOf = (pointer, box, size) => {')
-    const sizeSrc = r5ArrowDecl('const tipSizeOf = (rowCount) => {')
+    const sizeSrc = r5ArrowDecl('const tipSizeOf = (rows) => {')
     let tall = {}
     let tallError = ''
     try {
@@ -2366,11 +2508,13 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
         placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260, 72)
       const sizeOf = new Function('finiteOr', 'TIP_WIDTH', 'TIP_TITLE_HEIGHT', 'TIP_ROW_HEIGHT',
         sizeSrc + '\nreturn tipSizeOf')(r5FiniteOr, 260, 34, 17)
+      const rowsOf = (n) => Array.from({ length: n }, () => ({ label: 'x', value: '1' }))
       const box = { width: 520, height: 220 }
       tall = {
-        size13: sizeOf(13),
-        size0: sizeOf(0),
-        at: place({ x: 500, y: 210 }, box, sizeOf(13)),
+        size13: sizeOf(rowsOf(13)),
+        size0: sizeOf([]),
+        // 带精确值的行占两行：否则估高偏小，maxHeight 会把末尾内容裁掉
+        at: place({ x: 500, y: 210 }, box, sizeOf(rowsOf(13))),
         box,
       }
     } catch (error) {
@@ -2393,7 +2537,7 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
   // ⑩ 周视图热力图：容器只有一行格子（约 48px 高），浮层必须溢出而不是被截断
   {
     const placementSrc = r5ArrowDecl('const tipPlacementOf = (pointer, box, size) => {')
-    const sizeSrc = r5ArrowDecl('const tipSizeOf = (rowCount) => {')
+    const sizeSrc = r5ArrowDecl('const tipSizeOf = (rows) => {')
     let short = {}
     let shortError = ''
     try {
@@ -2401,11 +2545,12 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
         placementSrc + '\nreturn tipPlacementOf')(r5FiniteOr, 8, 260, 72)
       const sizeOf = new Function('finiteOr', 'TIP_WIDTH', 'TIP_TITLE_HEIGHT', 'TIP_ROW_HEIGHT',
         sizeSrc + '\nreturn tipSizeOf')(r5FiniteOr, 260, 34, 17)
+      const rowsOf = (n) => Array.from({ length: n }, () => ({ label: 'x', value: '1' }))
       // 单行周视图宿主：宽 830、高 48（HEAT_TOP 20 + pitch 24 + 4）
       const box = { width: 830, height: 48 }
       short = {
-        at: place({ x: 400, y: 24 }, box, sizeOf(4)),
-        size: sizeOf(4),
+        at: place({ x: 400, y: 24 }, box, sizeOf(rowsOf(4))),
+        size: sizeOf(rowsOf(4)),
         edge: place({ x: 820, y: 24 }, box, sizeOf(4)),
       }
     } catch (error) {
@@ -3532,15 +3677,17 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     const r7PieTipRows = r6RowsOf(r7PieTip)
     const r7PieTipExact = r7PieTipRows.length === 0 ? ''
       : r5All(r7PieTipRows[0]).filter((node) => String(node.props?.className ?? '') === 'uq-tip-exact').map((node) => r5Text(node)).join('')
-    check('client r7: pie chart centre total uses K/M and exposes the exact value (aria + hover)',
+    const r7PieTipText = r7PieTipRows.length === 0 ? '' : r5Text(r7PieTipRows[0])
+    check('client r7: pie chart centre total uses K/M and exposes the exact value (aria only, not in the tip)',
       r7PieSvg !== undefined && r7PieTexts.includes('1.2M') && r7PieTexts.includes('合计')
       && r7PieCenter !== undefined && String(r7PieCenter.props['aria-label']).includes(r7PieExact)
       && r7PieSlice !== undefined
       && r7PieTip !== undefined && r7PieTipRows.length === 2
-      && r7PieTipExact.includes(r7PieExact),
+      // 第二十一轮：浮层里只给换算值，精确值留在 aria-label 上
+      && r7PieTipExact === '' && r7PieTipText.includes('1.2M') && !r7PieTipText.includes(r7PieExact),
       JSON.stringify({
         texts: r7PieTexts, center: r7PieCenter?.props['aria-label'], slice: r7PieSlice?.props['aria-label'],
-        rows: r7PieTipRows.length, tipExact: r7PieTipExact,
+        rows: r7PieTipRows.length, tipExact: r7PieTipExact, tipText: r7PieTipText,
       }))
   }
 
@@ -3598,20 +3745,22 @@ check('visibility: buildQuota filters hidden cards and hidden windows',
     const r7LegendPairs = r7LegendNodes
       .map((node) => ({ title: String(node.props.title), aria: String(node.props['aria-label'] ?? '') }))
       .filter((entry) => entry.title.includes('tokens'))
-    check('client r7 repair: tooltips show the thousands value inline for bar/line/heat (not only a hidden title)',
+    check('client t21: chart/heatmap tooltips show ONLY the compact token value (no inline exact value)',
       r7BarTipRowsBig.length === 2
-      && r7RowTexts(r7BarTipRowsBig[0]).includes('1.2M') && r7BarTotalExact.join('').includes(r7ExactBig)
-      && r7RowTexts(r7BarTipRowsBig[1]).includes('1.2M') && r7BarModelExact.join('').includes(r7ExactBig)
+      && r7RowTexts(r7BarTipRowsBig[0]).includes('1.2M') && r7BarTotalExact.length === 0
+      && r7RowTexts(r7BarTipRowsBig[1]).includes('1.2M') && r7BarModelExact.length === 0
+      // 精确值仍保留在 svg 图元的 aria-label 上（读屏可读），只是不再画在浮层里
       && r7BarSegmentAria.includes(r7ExactBig)
-      && r7LineTipRows.length === 2 && r7LineExact.join('').includes(r7ExactBig)
+      && r7LineTipRows.length === 2 && r7LineExact.length === 0
       && r7LineDotAria.includes(r7ExactBig)
-      && r7HeatTipRowsBig.length === 3 && r7HeatExact.join('').includes(r7ExactBig)
+      && r7HeatTipRowsBig.length === 3 && r7HeatExact.length === 0
+      // 浮层正文里不再出现千分位原值
+      && !r7RowTexts(r7BarTipRowsBig[0]).includes(r7ExactBig)
+      && !r7RowTexts(r7HeatTipRowsBig[0]).includes(r7ExactBig)
       // 阈值 >999 的图例：title 带千分位精确区间、aria-label 与 title 一致
       && r7LegendPairs.length === 2 && r7LegendPairs.every((entry) => entry.title.includes(',') && entry.title.includes('（'))
       && r7LegendPairs.every((entry) => entry.aria === entry.title)
-      && clientSrc.includes("className: 'uq-tip-exact'")
-      && /\.uq-tip-exact \{[^}]*font-size: 10px/.test(clientSrc)
-      && clientSrc.includes('const tipTokenRow = (t, label, value) => {'),
+      && clientSrc.includes('const tipTokenRow = (t, label, value) => ({'),
       JSON.stringify({
         barText: r7BarTipRowsBig.map((row) => r7RowTexts(row)), barExact: [r7BarTotalExact, r7BarModelExact],
         barAria: r7BarSegmentAria, lineExact: r7LineExact, lineAria: r7LineDotAria, heatExact: r7HeatExact,

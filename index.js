@@ -1138,21 +1138,35 @@ export async function apply(ctx, config) {
    * 5h/7d are rolling windows (reset = earliest request inside + span, or
    * "not started" when empty); month is the fixed local calendar month.
    */
-  /** Sum one provider's ledger lines inside an arbitrary half-open interval. */
+  /** Sum one provider's ledger lines inside an arbitrary half-open interval.
+   *  第二十二轮：同时按模型分桶（token / 请求数 / 缓存读 / 输入），供配额窗口的
+   *  悬浮明细展示「按模型的用量、请求数、缓存率」——这些只有本机账本能给出。 */
   const intervalStats = (providerId, start, end) => {
     let tokens = 0
     let requests = 0
     let earliest
+    const models = new Map()
     for (const line of lines) {
       // Provider ids are the display-inferred ones (DEF-4), matching the
       // aggregation table and the quota card set.
       if (displayProvider(line) !== providerId) continue
       if (line.time < start || line.time >= end) continue
-      tokens += line.input + line.output + line.cacheRead + line.cacheWrite + line.reasoning
+      const lineTokens = line.input + line.output + line.cacheRead + line.cacheWrite + line.reasoning
+      tokens += lineTokens
       requests += line.requests
       if (earliest === undefined || line.time < earliest) earliest = line.time
+      const key = typeof line.model === 'string' && line.model !== '' ? line.model : 'unknown'
+      let bucket = models.get(key)
+      if (bucket === undefined) {
+        bucket = { tokens: 0, requests: 0, cacheRead: 0, input: 0 }
+        models.set(key, bucket)
+      }
+      bucket.tokens += lineTokens
+      bucket.requests += line.requests
+      bucket.cacheRead += line.cacheRead
+      bucket.input += line.input
     }
-    return { tokens, requests, earliest }
+    return { tokens, requests, earliest, models }
   }
 
   const localWindowStats = (providerId, now, windowId) => {
@@ -1183,19 +1197,69 @@ export async function apply(ctx, config) {
     return { ...stats, kind, resetAt, resetSource }
   }
 
+  /**
+   * 官方窗口的「当前周期」：官方只给**下一次重置时刻**，据此反推本机明细该统计哪一段。
+   * 23 轮修复：原先官方窗口的本机明细取的是**滚动窗口**（now-5h..now），与官方周期
+   * 不同步——官方刚重置成 0% 时，本机明细里还留着重置前的用量，看起来像「只累加不刷新」。
+   * 现在按 [下一次重置 - 跨度, now) 统计（重置后那一小段自然从 0 开始），
+   * 若 resetAt 已经过去则把周期向前滚到包含 now 的那一段。
+   */
+  const officialPeriodOf = (windowId, resetAt, now) => {
+    if (!Number.isFinite(resetAt)) return undefined
+    const stepOf = (time) => {
+      if (windowId !== 'month') return time + (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
+      const date = new Date(time)
+      return new Date(date.getFullYear(), date.getMonth() + 1, date.getDate()).getTime()
+    }
+    const backOf = (time) => {
+      if (windowId !== 'month') return time - (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
+      const date = new Date(time)
+      return new Date(date.getFullYear(), date.getMonth() - 1, date.getDate()).getTime()
+    }
+    let start = backOf(resetAt)
+    // 重置时刻可能已经过去：向前滚到包含 now 的那一段（上限保护，避免异常值死循环）。
+    for (let guard = 0; guard < 1000 && stepOf(start) <= now; guard += 1) start = stepOf(start)
+    const end = Math.min(now, stepOf(start))
+    if (!(end > start)) return undefined
+    return { start, end }
+  }
+
+  /** 模型分桶 → 下发结构：用量降序，缓存率按 (cacheRead / (input + cacheRead)) 计算。 */
+  const buildLocalModels = (models) => [...models.entries()]
+    .map(([model, stat]) => ({
+      model,
+      tokens: stat.tokens,
+      requests: stat.requests,
+      cacheRate: stat.input + stat.cacheRead > 0 ? stat.cacheRead / (stat.input + stat.cacheRead) : undefined,
+    }))
+    .sort((left, right) => right.tokens - left.tokens)
+
   const buildWindow = (providerId, windowId, now, officialEntry) => {
     // The panel lets the user hide a window. A hidden window is not produced at
     // all: user choice wins even when the official API has data for it.
     const manual = pluginConfig.providers?.[providerId]?.windows?.[windowId]
     if (manual?.hidden === true) return undefined
     const local = localWindowStats(providerId, now, windowId)
-    const base = { id: windowId, localTokens: local.tokens, localRequests: local.requests, localSince: local.earliest }
+    // 第二十二轮：窗口内按模型的明细（用量降序）；固定窗口分支会按锚定区间重算。
+    let localModels = buildLocalModels(local.models)
+    const base = { id: windowId, localTokens: local.tokens, localRequests: local.requests, localSince: local.earliest, localModels }
     const official = officialEntry?.status === 'ok'
       ? officialEntry.windows.find((entry) => entry.id === windowId)
       : undefined
     if (official !== undefined) {
+      // 第二十三轮：有官方数据时，本机明细按**官方当前周期**统计，而不是滚动窗口——
+      // 否则官方刚重置成 0% 时，明细里还留着重置前的用量，看起来像只累加不刷新。
+      const period = officialPeriodOf(windowId, official.resetAt, now)
+      if (period !== undefined) {
+        const scoped = intervalStats(providerId, period.start, period.end)
+        base.localTokens = scoped.tokens
+        base.localRequests = scoped.requests
+        base.localSince = scoped.earliest
+        localModels = buildLocalModels(scoped.models)
+      }
       return {
         ...base,
+        localModels,
         windowKind: 'api',
         ratio: official.used,
         limitSource: 'official-api',
@@ -1228,11 +1292,15 @@ export async function apply(ctx, config) {
         localTokens = stats.tokens
         localRequests = stats.requests
         localSince = stats.earliest
+        // 第二十二轮：按模型明细必须与「已用」同口径（锚定窗口），否则悬浮明细
+        // 会显示滚动 5h 的模型合计，和卡片上的数字对不上。
+        localModels = buildLocalModels(stats.models)
         resetAt = start + span
         resetSource = 'manual'
       }
       return {
         ...base,
+        localModels,
         localTokens,
         localRequests,
         localSince,

@@ -121,7 +121,7 @@ window.__ModuleLoader__.load({
       subIn: '输入 {in_}',
       subCache: '命中 {cache}',
       subOut: '输出 {out}',
-      subSince: '自 {day} 起累计',
+      subSince: '自 {at} 起累计',
       subPeakDayDate: '{day}',
       subPeakDayNone: '区间内暂无数据',
       quotaTitle: '供应商配额窗口',
@@ -142,6 +142,13 @@ window.__ModuleLoader__.load({
       resetIn: '重置倒计时',
       resetAt: '重置时刻',
       localTokens: '本机 {tokens} tok · {requests} 请求',
+      tokensExact: '精确 {n} tokens',
+      quotaTipTokens: 'Token 总数：{n}',
+      quotaTipRequests: '请求总数：{n} 次',
+      quotaTipByModel: '按模型：',
+      quotaTipModelLine: '{model} · {tokens} · {requests} 次请求 · 缓存 {cache}',
+      quotaTipMoreModels: '…还有 {n} 个模型',
+      quotaTipEmptyModels: '该窗口内没有本机用量记录',
       limitOfficial: '100%（官方 API）',
       limitManual: '{n}（手工配置）',
       limitUnknown: '—（上限未知）',
@@ -341,7 +348,7 @@ window.__ModuleLoader__.load({
       subIn: 'in {in_}',
       subCache: 'hit {cache}',
       subOut: 'out {out}',
-      subSince: 'since {day}',
+      subSince: 'since {at}',
       subPeakDayDate: '{day}',
       subPeakDayNone: 'no data in range',
       quotaTitle: 'Provider quota windows',
@@ -362,6 +369,13 @@ window.__ModuleLoader__.load({
       resetIn: 'Resets in',
       resetAt: 'Reset at',
       localTokens: 'local {tokens} tok · {requests} req',
+      tokensExact: '{n} tokens exactly',
+      quotaTipTokens: 'Total tokens: {n}',
+      quotaTipRequests: 'Total requests: {n}',
+      quotaTipByModel: 'By model:',
+      quotaTipModelLine: '{model} · {tokens} · {requests} req · cache {cache}',
+      quotaTipMoreModels: '…{n} more models',
+      quotaTipEmptyModels: 'No local usage in this window',
       limitOfficial: '100% (official API)',
       limitManual: '{n} (manual)',
       limitUnknown: '— (limit unknown)',
@@ -949,7 +963,8 @@ window.__ModuleLoader__.load({
       .uq-drag-handle { cursor: grab; color: var(--dsw-alias-label-secondary); padding: 2px 4px; border-radius: 4px; font-size: 13px; line-height: 1; }
       .uq-drag-handle:hover, .uq-drag-handle:focus-visible { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); outline: none; }
       .uq-drag-handle:active { cursor: grabbing; }
-      .uq-collapse-btn { border: none; background: none; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 13px; line-height: 1; }
+      /* 第二十五轮：按钮里现在装的是 SVG 折角，用 flex 居中（原先是文本字形靠 line-height 撑）。 */
+      .uq-collapse-btn { display: inline-flex; align-items: center; justify-content: center; border: none; background: none; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: 13px; line-height: 1; }
       .uq-collapse-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
       .uq-hide-btn { font-size: 11px; }
       .uq-hide-btn:hover { color: var(--dsw-alias-state-error-primary); }
@@ -1058,14 +1073,16 @@ window.__ModuleLoader__.load({
          其上；pointer-events:none 不抢悬停；两列 grid 让「指标名 …… 数值」右对齐；
          底色/描边/文字全走主题 token，明暗两套自动跟随（暗主题另加阴影）。 */
       .uq-tip-host { position: relative; }
-      .uq-tip { position: absolute; z-index: 5; pointer-events: none; box-sizing: border-box; min-width: 132px; max-width: 260px; overflow: hidden; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 11px; line-height: 1.55; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16); }
+      /* 第二十轮：浮层改成**一张整体网格**（每行 display:contents 把两个 span 交给同一张 grid），
+         这样所有行的「指标名 / 数值」共用同一列宽——原先是每行各成一张 grid，
+         同一列在不同行宽度不同，数值的左边缘参差不齐。 */
+      .uq-tip { position: absolute; z-index: 5; pointer-events: none; box-sizing: border-box; display: grid; grid-template-columns: minmax(0, max-content) auto; column-gap: 10px; align-items: baseline; min-width: 132px; max-width: 260px; overflow: hidden; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 11px; line-height: 1.55; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16); }
       .uq-page[data-uq-theme='dark'] .uq-tip { background: var(--dsw-alias-bg-layer-2); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55); }
-      .uq-tip-title { font-weight: 600; margin-bottom: 3px; overflow-wrap: anywhere; }
-      .uq-tip-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; font-variant-numeric: tabular-nums; }
+      .uq-tip-title { grid-column: 1 / -1; font-weight: 600; margin-bottom: 3px; overflow-wrap: anywhere; }
+      .uq-tip-row { display: contents; font-variant-numeric: tabular-nums; }
       .uq-tip-label { color: var(--dsw-alias-label-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .uq-tip-value { text-align: right; white-space: nowrap; }
-      /* 第七轮修复（↔ RA-F1）：浮层里的千分位精确值片段——次要色、小一号字，与紧凑值同行。 */
-      .uq-tip-exact { margin-left: 2px; font-size: 10px; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+      .uq-tip-value { justify-self: end; text-align: right; white-space: nowrap; }
+      /* 第七轮修复（↔ RA-F1）：浮层里的千分位精确值片段。第二十轮改成**独占一行**——
     `
 
     // -----------------------------------------------------------------------
@@ -1118,14 +1135,45 @@ window.__ModuleLoader__.load({
       const exhausted = win.exceeded === true || (ratio !== undefined && ratio >= 1)
       // 第十五轮：数据来自官方接口时，来源标 / 状态标悬浮显示该接口地址。
       const apiTitle = typeof win.apiUrl === 'string' && win.apiUrl !== '' ? t('apiUrlHint', { url: win.apiUrl }) : undefined
+      /**
+       * 第十九轮：窗口里的 token 一律用 K/M/B 紧凑显示，精确值挂到悬浮提示上
+       * （原先是千分位全量数字，四位以上就把「已用 / 剩余」挤成两行）。
+       * 第二十轮：提示里**一个数据一行**（`\n` 分段），不再用「·」堆成一行。
+       * 第二十二轮：再加「按模型」的明细——用量、请求数、缓存率各一行一个模型。
+       */
+      const modelLines = () => {
+        const list = Array.isArray(win.localModels) ? win.localModels : []
+        if (list.length === 0) return [t('quotaTipEmptyModels')]
+        // 太多的模型会让原生提示过长：只列前 8 个，其余给一行汇总。
+        const head = list.slice(0, 8).map((entry) => t('quotaTipModelLine', {
+          model: String(entry.model ?? ''),
+          tokens: fmtTokensCompact(entry.tokens),
+          requests: fmtExact(entry.requests),
+          cache: pct(entry.cacheRate),
+        }))
+        if (list.length > 8) head.push(t('quotaTipMoreModels', { n: fmtExact(list.length - 8) }))
+        return head
+      }
+      const tokenTitle = (value) => {
+        const parts = []
+        if (Number.isFinite(value)) parts.push(t('tokensExact', { n: fmtExact(value) }))
+        if (Number.isFinite(win.localTokens)) parts.push(t('quotaTipTokens', { n: fmtTokensCompact(win.localTokens) }))
+        if (Number.isFinite(win.localRequests)) parts.push(t('quotaTipRequests', { n: fmtExact(win.localRequests) }))
+        // 第二十四轮：起始统计时间给到时:分（滚动窗口的起点经常落在某个小时里，
+        // 只给日期看不出「这次窗口从几点开始算」）。
+        if (Number.isFinite(win.localSince)) parts.push(t('subSince', { at: fmtDayMinute(win.localSince) }))
+        parts.push(t('quotaTipByModel'))
+        parts.push(...modelLines())
+        return parts.join('\n')
+      }
       const limitText = win.limitSource === 'official-api' ? t('limitOfficial')
-        : win.limitSource === 'manual' ? t('limitManual', { n: fmt(win.limitTokens) })
+        : win.limitSource === 'manual' ? t('limitManual', { n: fmtTokensCompact(win.limitTokens) })
         : t('limitUnknown')
       const limitTag = win.limitSource === 'official-api' ? h('span', { className: 'uq-tag uq-tag-api', title: apiTitle }, t('srcOfficial'))
         : win.limitSource === 'manual' ? h('span', { className: 'uq-tag uq-tag-manual' }, t('srcManual'))
         : h('span', { className: 'uq-tag uq-tag-warn' }, t('srcUnknown'))
       const remainingText = win.remainingRatio !== undefined ? t('remainPercent', { p: pct(win.remainingRatio) })
-        : win.remainingTokens !== undefined ? t('remainTokens', { n: fmt(win.remainingTokens) })
+        : win.remainingTokens !== undefined ? t('remainTokens', { n: fmtTokensCompact(win.remainingTokens) })
         : '—'
       const resetSourceText = win.resetSource === 'official-api' ? t('srcOfficial')
         : win.resetSource === 'manual' ? t('srcManual')
@@ -1139,10 +1187,19 @@ window.__ModuleLoader__.load({
         h('div', { className: 'uq-kv' },
           h('span', null, t('used')),
           h('span', null,
-            ratio !== undefined ? h('b', { style: { color: exhausted ? 'var(--dsw-alias-state-error-primary)' : undefined } }, pct(ratio) + (exhausted ? ` (${t('exhausted')})` : '')) : h('b', null, fmt(win.localTokens), ' tok'),
-            ' · ', h('span', { className: 'uq-dim' }, t('localTokens', { tokens: fmt(win.localTokens), requests: fmt(win.localRequests) })))),
-        h('div', { className: 'uq-kv' }, h('span', null, t('limit')), h('span', null, limitText, ' ', limitTag)),
-        h('div', { className: 'uq-kv' }, h('span', null, t('remaining')), h('span', null, remainingText)),
+            ratio !== undefined
+              ? h('b', { style: { color: exhausted ? 'var(--dsw-alias-state-error-primary)' : undefined } }, pct(ratio) + (exhausted ? ` (${t('exhausted')})` : ''))
+              : h('b', { title: tokenTitle(win.localTokens) }, fmtTokensCompact(win.localTokens), ' tok'),
+            ' · ', h('span', {
+              className: 'uq-dim',
+              title: tokenTitle(win.localTokens),
+            }, t('localTokens', { tokens: fmtTokensCompact(win.localTokens), requests: fmt(win.localRequests) })))),
+        h('div', { className: 'uq-kv' },
+          h('span', null, t('limit')),
+          h('span', { title: tokenTitle(win.limitTokens) }, limitText, ' ', limitTag)),
+        h('div', { className: 'uq-kv' },
+          h('span', null, t('remaining')),
+          h('span', { title: tokenTitle(win.remainingTokens) }, remainingText)),
         ratio !== undefined && h('div', { className: 'uq-bar', role: 'progressbar', 'aria-valuenow': Math.round(ratio * 100) },
           h('i', { style: { width: Math.min(100, Math.max(0, ratio * 100)) + '%', background: barColor(ratio) } })),
         h('div', { className: 'uq-kv' },
@@ -1200,7 +1257,8 @@ window.__ModuleLoader__.load({
             'aria-expanded': !collapsed,
             onClick: (event) => { event.stopPropagation(); toggle() },
             onKeyDown: (event) => event.stopPropagation(),
-          }, collapsed ? '▸' : '▾'),
+            // 第二十五轮：与聚合维度列表里的展开箭头同一套 SVG 折角（原先是 ▾/▸ 文本字形）。
+          }, h(ExpandArrow, { open: !collapsed })),
           // 显隐（第十轮）：整块不渲染，与「收起」不同；隐藏后可在页首的
           // 「已隐藏模块」一行恢复，所以不需要二次确认。
           h('button', {
@@ -1744,10 +1802,11 @@ window.__ModuleLoader__.load({
       }
     }
     /** 浮层尺寸估算（纯函数）：宽度按 CSS max-width，高度 = 标题行 + 每行指标。
-     *  show() 用它把行数换算成夹取用的尺寸，自检可直接验证 10+ 行的估值。 */
-    const tipSizeOf = (rowCount) => {
-      const rows = Math.max(0, finiteOr(rowCount) ?? 0)
-      return { width: TIP_WIDTH, height: TIP_TITLE_HEIGHT + TIP_ROW_HEIGHT * rows }
+     *  show() 用它把行数换算成夹取用的尺寸，自检可直接验证 10+ 行的估值。
+     *  （第二十一轮起浮层每行都只有一行文字，行高即 TIP_ROW_HEIGHT。） */
+    const tipSizeOf = (rows) => {
+      const lines = Array.isArray(rows) ? rows.length : 0
+      return { width: TIP_WIDTH, height: TIP_TITLE_HEIGHT + TIP_ROW_HEIGHT * lines }
     }
     /**
      * 浮层状态 + 宿主容器：四个图表与热力图共用同一套定位/清空逻辑。
@@ -1770,25 +1829,21 @@ window.__ModuleLoader__.load({
           box.width = finiteOr(rect?.width) ?? 0
           box.height = finiteOr(rect?.height) ?? 0
         }
-        const rowCount = Array.isArray(rows) ? rows.length : 0
-        const size = tipSizeOf(rowCount)
+        const size = tipSizeOf(rows)
         setTip({ ...tipPlacementOf({ x: px, y: py }, box, size), title, rows })
       }
       return { tip, hostProps: { ref: host, className: 'uq-tip-host', onMouseLeave: hide }, show, hide }
     }
     /**
-     * 第七轮修复（↔ RA-F1）：「悬停显示千分位精确值」必须在浮层里真正兑现——
-     * 浮层 pointer-events:none，写在值上的 title 属性用户看不到。因此 token 行在紧凑值
-     * 后面再给一段括号精确值（.uq-tip-exact 次要小字），紧凑值与精确值相同时不重复；
-     * title 仍保留纯精确值，供 DOM 断言与读屏使用。
+     * 第二十一轮：浮层里的 Token 用量**只展示换算后的 K/M/B 值**，不再附括号精确原值
+     * （用户要求：提示里只要紧凑值）。精确值仍写在该值的 `title` 上，
+     * 供读屏与 DOM 断言使用——浮层本身 pointer-events:none，可见文本里已不再有原值。
      */
-    const tipTokenRow = (t, label, value) => {
-      const compactText = fmtTokensCompact(value)
-      const exactText = fmtExact(value)
-      const row = { label, value: compactText, title: exactText }
-      if (compactText !== exactText) row.exact = t('parenOpen') + exactText + t('parenClose')
-      return row
-    }
+    const tipTokenRow = (t, label, value) => ({
+      label,
+      value: fmtTokensCompact(value),
+      title: fmtExact(value),
+    })
     /** 浮层视图：首行标题 + 每项一行「指标名 …… 数值」两列 grid；pointer-events:none
      *  （CSS）不抢悬停，配色走主题 token 跟随明暗。tip 为 null 时不渲染。
      *  第七轮：数值行可带 title（token 行放千分位精确值）；第七轮修复：可再带 exact
@@ -1808,9 +1863,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'uq-tip-title' }, tip.title),
         rows.map((row, index) => h('div', { key: index, className: 'uq-tip-row' },
           h('span', { className: 'uq-tip-label' }, row.label),
-          h('span', { className: 'uq-tip-value', title: row.title },
-            row.value,
-            row.exact !== undefined && h('span', { className: 'uq-tip-exact' }, row.exact)))))
+          h('span', { className: 'uq-tip-value', title: row.title }, row.value))))
     }
     /** 浮层宿主：包住图表视口（滚动容器/ SVG），把浮层本身固定在最上层。 */
     const tipHost = (tipCtl, ...children) => h('div', tipCtl.hostProps, ...children, h(ChartTip, { tip: tipCtl.tip }))
@@ -1869,15 +1922,12 @@ window.__ModuleLoader__.load({
         for (const sub of buckets) {
           const value = totalOf(sub)
           if (value <= 0) continue
-          const compactText = fmtTokensCompact(value)
-          const exactText = fmtExact(value)
-          const modelRow = {
+          // 第二十一轮：同样只给换算后的值（+ 占比），精确原值只留在 title 上。
+          rows.push({
             label: sub.key,
-            value: compactText + ' · ' + pct(total > 0 ? value / total : undefined),
-            title: exactText,
-          }
-          if (compactText !== exactText) modelRow.exact = t('parenOpen') + exactText + t('parenClose')
-          rows.push(modelRow)
+            value: fmtTokensCompact(value) + ' · ' + pct(total > 0 ? value / total : undefined),
+            title: fmtExact(value),
+          })
         }
         return { title: row.key, rows }
       }
@@ -3979,7 +4029,7 @@ window.__ModuleLoader__.load({
             h(KpiCard, {
               label: t('kpiTotal'), value: fmtTokensCompact(totalOf(snap.kpi.total)),
               valueTitle: fmtExact(totalOf(snap.kpi.total)),
-              sub: snap.counts.firstTime !== undefined ? t('subSince', { day: fmtDay(snap.counts.firstTime) }) + ' · ' + t('subRequests', { n: fmt(snap.kpi.total.requests) }) : t('subRequests', { n: fmt(snap.kpi.total.requests) }),
+              sub: snap.counts.firstTime !== undefined ? t('subSince', { at: fmtDay(snap.counts.firstTime) }) + ' · ' + t('subRequests', { n: fmt(snap.kpi.total.requests) }) : t('subRequests', { n: fmt(snap.kpi.total.requests) }),
             }),
             h(KpiCard, {
               label: t('kpiTotalHit'), value: pct(totalRate), valueStyle: { color: rateColor(totalRate) },
