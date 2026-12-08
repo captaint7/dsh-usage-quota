@@ -645,6 +645,179 @@ check('client: quota card has a one-click remove plus a restore list for hidden 
     && !clientSrc.includes('uq-heat-bands') && !clientSrc.includes('heatBands')
     && !clientSrc.includes("heatBands: "))
 }
+// 第三十五轮：声明式额度解析 + 探测守卫（新供应商不改代码）。
+{
+  const sliceFn = (marker) => {
+    const start = indexSrc.indexOf(marker)
+    if (start < 0) return ''
+    let depth = 0
+    for (let index = indexSrc.indexOf('{', start); index < indexSrc.length; index += 1) {
+      if (indexSrc[index] === '{') depth += 1
+      else if (indexSrc[index] === '}') {
+        depth -= 1
+        if (depth === 0) return indexSrc.slice(start, index + 1)
+      }
+    }
+    return ''
+  }
+  let parsed = {}
+  let parseError = ''
+  try {
+    const finiteOf = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+    const instantMs = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+    const pickPath = new Function(sliceFn('const pickPath = (value, path) => {') + '\nreturn pickPath')()
+    const windowFromRule = new Function('finite', 'instant', 'pickPath', 'QUOTA_MODES',
+      sliceFn('const windowFromRule = (body, rule) => {') + '\nreturn windowFromRule')(finiteOf, instantMs, pickPath, ['ratio', 'percent', 'usedOverCap'])
+    const parseDeclaredQuota = new Function('finite', 'instant', 'pickPath', 'QUOTA_MODES', 'windowFromRule',
+      sliceFn('const parseDeclaredQuota = (rule, sources) => {') + '\nreturn parseDeclaredQuota')(finiteOf, instantMs, pickPath, ['ratio', 'percent', 'usedOverCap'], windowFromRule)
+
+    // 模拟一家「新供应商」：完全用配置描述，不写任何解析代码
+    const creditBody = { windowLimits: { fiveHour: { used: 2, cap: 8, resetAt: 1796730826765 }, weekly: { used: 10, cap: 40, resetAt: 1797317626765 } } }
+    const ratioBody = { usages: { limit_5h: { used_ratio: 0.25, reset_time: 1796730826765 } } }
+    const percentBody = { usage: { rolling: { percent: 5, resetsAt: 1796730826765 } } }
+    parsed = {
+      credit: parseDeclaredQuota({
+        urls: ['https://a/v1/credits'],
+        windows: {
+          '5h': { mode: 'usedOverCap', used: 'windowLimits.fiveHour.used', cap: 'windowLimits.fiveHour.cap', reset: 'windowLimits.fiveHour.resetAt' },
+          '7d': { mode: 'usedOverCap', used: 'windowLimits.weekly.used', cap: 'windowLimits.weekly.cap' },
+        },
+      }, { 'https://a/v1/credits': creditBody }),
+      ratio: parseDeclaredQuota({ urls: ['https://b/usages'], windows: { '5h': { mode: 'ratio', used: 'usages.limit_5h.used_ratio', reset: 'usages.limit_5h.reset_time' } } },
+        { 'https://b/usages': ratioBody }),
+      percent: parseDeclaredQuota({ urls: ['https://c/usage'], windows: { '5h': { mode: 'percent', used: 'usage.rolling.percent', reset: 'usage.rolling.resetsAt' } } },
+        { 'https://c/usage': percentBody }),
+      // 多端点：窗口可各自指定 url
+      multi: parseDeclaredQuota({
+        urls: ['https://d/credits', 'https://d/sub'],
+        windows: {
+          '5h': { mode: 'usedOverCap', used: 'a.used', cap: 'a.cap', url: 'https://d/credits' },
+          month: { mode: 'ratio', used: 'p', url: 'https://d/sub' },
+        },
+      }, { 'https://d/credits': { a: { used: 1, cap: 4 } }, 'https://d/sub': { p: 0.5 } }),
+      // 缺字段 / cap=0 / 无 body → 该窗口跳过
+      broken: parseDeclaredQuota({ urls: ['https://e/x'], windows: { '5h': { mode: 'usedOverCap', used: 'a', cap: 'b' }, '7d': { mode: 'ratio', used: 'missing' } } },
+        { 'https://e/x': { a: 3, b: 0 } }),
+    }
+    // pickPath 单独验
+    parsed.path = [pickPath({ a: { b: [{ c: 7 }] } }, 'a.b.0.c'), pickPath({ a: 1 }, 'a.b.c'), pickPath({ a: 1 }, '')]
+    parsed.guard = ['http://localhost/x', 'https://127.0.0.1/x', 'https://192.168.1.1/x', 'https://172.16.0.1/x', 'ftp://x/y', 'file:///c:/x', 'https://api.example.com/ok']
+      .map((url) => {
+        const probeUrlAllowed = new Function('URL', sliceFn('const probeUrlAllowed = (raw) => {') + '\nreturn probeUrlAllowed')(URL)
+        return probeUrlAllowed(url) === undefined
+      })
+  } catch (error) {
+    parseError = String(error?.message ?? error)
+  }
+  const byId = (list, id) => (list ?? []).find((entry) => entry.id === id)
+  check('index t35: declarative quota rule turns a plain-JSON description into windows (no code per provider)',
+    parseError === ''
+    // usedOverCap：2/8 = 0.25，上限 8 点、剩 6 点
+    && Math.abs(byId(parsed.credit, '5h').ratio - 0.25) < 1e-9
+    && byId(parsed.credit, '5h').limitTokens === 8 && byId(parsed.credit, '5h').remainingTokens === 6
+    && byId(parsed.credit, '5h').resetAt === 1796730826765
+    && Math.abs(byId(parsed.credit, '7d').ratio - 0.25) < 1e-9
+    // ratio 直接用；percent 除 100
+    && Math.abs(byId(parsed.ratio, '5h').ratio - 0.25) < 1e-9
+    && Math.abs(byId(parsed.percent, '5h').ratio - 0.05) < 1e-9
+    // 多端点：两个窗口各取各自 URL
+    && Math.abs(byId(parsed.multi, '5h').ratio - 0.25) < 1e-9
+    && Math.abs(byId(parsed.multi, 'month').ratio - 0.5) < 1e-9
+    // 异常输入不产生窗口
+    && parsed.broken.length === 0
+    // 路径取值
+    && parsed.path[0] === 7 && parsed.path[1] === undefined && parsed.path[2] === undefined
+    // 探测守卫：内网/本机/非 http(s) 一律拒绝，公网 https 放行
+    && JSON.stringify(parsed.guard) === JSON.stringify([false, false, false, false, false, false, true])
+    // 路由与配置归一化都接上了
+    && indexSrc.includes("PROBE_PATH = '/usage-quota/api/probe'")
+    && indexSrc.includes('probeHandler')
+    && indexSrc.includes('quotaRule: declaredRule')
+    && indexSrc.includes('parseDeclaredQuota(rule, sources)'),
+    parseError !== '' ? parseError : JSON.stringify(parsed).slice(0, 400))
+}
+
+// 第三十五轮：前端探测 UI 与规则编辑器存在，且探测只走 POST /api/probe。
+{
+  check('client t35: card editor exposes URL probe + field mapping, and probes only via the probe route',
+    clientSrc.includes("const PROBE_URL = '/usage-quota/api/probe'")
+    && clientSrc.includes('const probeUrl = async (url, keyRef) =>')
+    && /fetch\(PROBE_URL, \{\s*\n\s*method: 'POST'/.test(clientSrc)
+    // 编辑器里有 URL 文本框、探测按钮与三种模式
+    && clientSrc.includes('uq-rule-urls') && clientSrc.includes("t('ruleProbe')")
+    && clientSrc.includes("value: 'ratio'") && clientSrc.includes("value: 'percent'") && clientSrc.includes("value: 'usedOverCap'")
+    // 规则草稿能回写成 quotaRule（保存链路完整）
+    && clientSrc.includes('const quotaRuleOf = (draft) =>')
+    && clientSrc.includes('quotaRule: quotaRuleOf(draft)')
+    && /urlsText/.test(clientSrc) && /ruleWindows/.test(clientSrc))
+}
+
+// 第三十四轮：Command Code 官方额度（/v1/billing/credits + /v1/billing/subscriptions）。
+{
+  const parseSrc = (() => {
+    const start = indexSrc.indexOf('const parseCommandCode = (body) => {')
+    if (start < 0) return ''
+    let depth = 0
+    for (let index = indexSrc.indexOf('{', start); index < indexSrc.length; index += 1) {
+      if (indexSrc[index] === '{') depth += 1
+      else if (indexSrc[index] === '}') {
+        depth -= 1
+        if (depth === 0) return indexSrc.slice(start, index + 1)
+      }
+    }
+    return ''
+  })()
+  let parsed = {}
+  let parseError = ''
+  try {
+    // 这两个纯函数在这里内联，避免依赖后面才定义的测试辅助。
+    const finiteOf = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+    const instantMs = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined)
+    const parseCommandCode = new Function('finite', 'instant',
+      parseSrc + '\nreturn parseCommandCode')(finiteOf, instantMs)
+    // 真实响应节选（cap 14 / 35，used 0.932022924）
+    parsed = parseCommandCode({
+      credits: { monthlyCredits: 69.067977076 },
+      windowLimits: {
+        limited: true,
+        fiveHour: { used: 0.932022924, cap: 14, exceeded: false, resetAt: 1796730826765 },
+        weekly: { used: 0.932022924, cap: 35, exceeded: false, resetAt: 1797317626765 },
+      },
+    })
+    // cap 为 0 / 缺失 → 跳过该窗口，不能算出 Infinity
+    parsed.zeroCap = parseCommandCode({ windowLimits: { fiveHour: { used: 1, cap: 0 }, weekly: { used: 1 } } })
+    parsed.empty = parseCommandCode({})
+  } catch (error) {
+    parseError = String(error?.message ?? error)
+  }
+  const byId = (list, id) => (list ?? []).find((entry) => entry.id === id)
+  check('index t34: Command Code credits endpoint maps 5h/weekly windows (used/cap → ratio)',
+    parseError === ''
+    // 比例 = used / cap；重置时刻透传
+    && Math.abs(byId(parsed, '5h').used - 0.932022924 / 14) < 1e-9
+    && byId(parsed, '5h').resetAt === 1796730826765
+    && Math.abs(byId(parsed, '7d').used - 0.932022924 / 35) < 1e-9
+    && byId(parsed, '7d').resetAt === 1797317626765
+    // 额度点当「上限 / 剩余」下发：卡片能显示 14 点、剩 13.07 点
+    && byId(parsed, '5h').limitTokens === 14 && byId(parsed, '5h').remainingTokens === 13
+    && byId(parsed, '5h').exceeded === false
+    // 异常输入不产生垃圾窗口
+    && parsed.zeroCap.length === 0 && parsed.empty.length === 0
+    // 端点、凭据 ref、卡片显示名都接上了
+    && indexSrc.includes("COMMAND_CODE_CREDITS_URL = 'https://api.commandcode.ai/v1/billing/credits'")
+    && indexSrc.includes("COMMAND_CODE_SUBSCRIPTION_URL = 'https://api.commandcode.ai/v1/billing/subscriptions'")
+    && indexSrc.includes("'COMMAND_CODE_GOAT_API_KEY'")
+    && indexSrc.includes("'command-code-goat': 'Command Code'")
+    // 月窗口用套餐周期结束时间
+    && indexSrc.includes("windows.push({ id: 'month', used: 0, resetAt: plan.periodEnd")
+    // 官方分支把额度点透传给前端（否则卡片只有百分比，看不到 14 点 / 剩 13 点）
+    && /limitTokens: Number\.isFinite\(official\.limitTokens\)/.test(indexSrc)
+    && /remainingTokens: Number\.isFinite\(official\.remainingTokens\)/.test(indexSrc)
+    && clientSrc.includes("limitOfficialNumber: '{n} 点（官方 API）'")
+    && clientSrc.includes("t('limitOfficialNumber', { n: fmtTokensCompact(win.limitTokens) })"),
+    parseError !== '' ? parseError : JSON.stringify(parsed))
+}
+
 check('index t15: official quota entries record the upstream URL and forward it per window',
   indexSrc.includes('url: KIMI_USAGE_URL') && indexSrc.includes('url: OPENCODE_GO_USAGE_URL')
   && /apiUrl: typeof officialEntry\.url === 'string' \&\& officialEntry\.url !== '' \? officialEntry\.url : undefined/.test(indexSrc)

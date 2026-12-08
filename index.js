@@ -45,6 +45,8 @@ import {
 const SNAPSHOT_PATH = '/usage-quota/api/snapshot'
 const QUOTA_PATH = '/usage-quota/api/quota'
 const CONFIG_PATH = '/usage-quota/api/config'
+/** 第三十五轮：额度接口探测（只读 GET，用于接入新供应商时先看响应结构）。 */
+const PROBE_PATH = '/usage-quota/api/probe'
 /** 按需拉取「最近请求明细」的增量行（不进常规快照请求）。 */
 const RECENT_PATH = '/usage-quota/api/recent'
 /** 快照里最多带回的最新请求条数（面板默认只显示 10 条，更多走 RECENT_PATH）。 */
@@ -59,8 +61,13 @@ const SEVEN_DAYS = 7 * 86400e3
 // credential store; keys never leave the Host).
 const KIMI_USAGE_URL = 'https://api.kimi.com/coding/v1/usages'
 const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/zen/go/v1/usage'
+// Command Code：窗口额度点在 /v1/billing/credits，套餐周期在 /v1/billing/subscriptions
+// （两个端点都是 CLI 自己在用的，鉴权同 Provider API：Authorization: Bearer <key>）。
+const COMMAND_CODE_CREDITS_URL = 'https://api.commandcode.ai/v1/billing/credits'
+const COMMAND_CODE_SUBSCRIPTION_URL = 'https://api.commandcode.ai/v1/billing/subscriptions'
 const KIMI_KEY_REFS = ['KIMI_CODING_API_KEY']
 const OPENCODE_GO_KEY_REFS = ['OPENCODE_GO_API_KEY', 'OPENCODEGO_API_KEY']
+const COMMAND_CODE_KEY_REFS = ['COMMAND_CODE_GOAT_API_KEY', 'COMMAND_CODE_API_KEY']
 const UPSTREAM_TIMEOUT_MS = 20_000
 const UPSTREAM_ATTEMPTS = 2
 const QUOTA_FRESH_MS = 90_000
@@ -1157,10 +1164,130 @@ export async function apply(ctx, config) {
     return windows
   }
 
+  /**
+   * 第三十五轮：声明式额度解析。
+   *
+   * 目标是「接一家新供应商不用改代码」：用户在卡片配置里填
+   *   - urls：候选 URL 列表（探测用）
+   *   - rule：每个窗口从哪条 URL、取什么字段
+   * Host 只实现三种**计算模式**（覆盖目前见到的全部形态），不做表达式引擎：
+   *   ratio    已用比例直接给（Kimi：0.0553）
+   *   percent  百分比（OpenCode Go：4 → 0.04）
+   *   usedOverCap  已用 / 上限（Command Code：0.93 / 14）
+   */
+  const QUOTA_MODES = ['ratio', 'percent', 'usedOverCap']
+  const MAX_PROBE_URLS = 6
+  const MAX_PROBE_BYTES = 120_000
+
+  /** 点路径取值：`a.b.0.c`，容忍缺字段与数组下标。 */
+  const pickPath = (value, path) => {
+    if (typeof path !== 'string' || path === '') return undefined
+    let cursor = value
+    for (const part of path.split('.')) {
+      if (cursor === null || cursor === undefined) return undefined
+      if (Array.isArray(cursor)) {
+        const index = Number.parseInt(part, 10)
+        if (!Number.isSafeInteger(index)) return undefined
+        cursor = cursor[index]
+        continue
+      }
+      if (typeof cursor !== 'object') return undefined
+      cursor = cursor[part]
+    }
+    return cursor
+  }
+
+  /** 单窗口取值：按 mode 把 (used/percent/cap) 换算成 0..1 的比例。 */
+  const windowFromRule = (body, rule) => {
+    if (rule === null || typeof rule !== 'object') return undefined
+    const mode = QUOTA_MODES.includes(rule.mode) ? rule.mode : 'ratio'
+    const reset = instant(pickPath(body, rule.reset))
+    if (mode === 'ratio' || mode === 'percent') {
+      const raw = finite(pickPath(body, rule.used))
+      if (raw === undefined) return undefined
+      const used = mode === 'percent' ? raw / 100 : raw
+      if (!(used >= 0)) return undefined
+      return { ratio: Math.min(1, Math.max(0, used)), resetAt: reset, exceeded: rule.exceeded === true }
+    }
+    const used = finite(pickPath(body, rule.used))
+    const cap = finite(pickPath(body, rule.cap))
+    if (used === undefined || cap === undefined || cap <= 0) return undefined
+    return {
+      ratio: Math.min(1, Math.max(0, used / cap)),
+      resetAt: reset,
+      exceeded: rule.exceeded === true,
+      limitTokens: Math.round(cap),
+      remainingTokens: Math.max(0, Math.round(cap - used)),
+    }
+  }
+
+  /**
+   * 声明式规则 → windows。`sources` 是 {url: body} 的映射（同一家的多个端点），
+   * rule.url 指向用哪一个；缺省用第一条。
+   */
+  const parseDeclaredQuota = (rule, sources) => {
+    const windows = []
+    if (rule === null || typeof rule !== 'object') return windows
+    const byWindow = rule.windows
+    if (byWindow === null || typeof byWindow !== 'object') return windows
+    const defaultUrl = Array.isArray(rule.urls) && rule.urls.length > 0 ? rule.urls[0] : undefined
+    for (const [windowId, entry] of Object.entries(byWindow)) {
+      if (entry === null || typeof entry !== 'object') continue
+      const url = typeof entry.url === 'string' && entry.url !== '' ? entry.url : defaultUrl
+      const body = url === undefined ? undefined : sources?.[url]
+      if (body === undefined) continue
+      const parsed = windowFromRule(body, entry)
+      if (parsed === undefined) continue
+      windows.push({ id: windowId, ...parsed })
+    }
+    return windows
+  }
+
+  /** 该供应商是否配了声明式规则（有它就不再走内置解析）。 */
+  const declareOf = (providerId) => {
+    const rule = pluginConfig.providers?.[providerId]?.quotaRule
+    if (rule === null || typeof rule !== 'object') return undefined
+    if (!Array.isArray(rule.urls) || rule.urls.length === 0) return undefined
+    return rule
+  }
+
+  /**
+   * Command Code（`/v1/billing/credits`，CLI 自己用的就是这个端点）：
+   * `windowLimits.fiveHour | weekly` 各带 {used, cap, resetAt, exceeded}，单位是**额度点**
+   * （credit），不是 token；`credits.monthlyCredits` 是当月剩余额度点。
+   * used/cap → 比例；cap 为 0 或缺失时无法算比例，直接跳过该窗口。
+   * 另取 `/v1/billing/subscriptions` 的 `currentPeriodStart/End`（planId 供卡片显示）。
+   */
+  const parseCommandCode = (body) => {
+    const windows = []
+    const limits = body?.windowLimits ?? {}
+    const windowOf = (key, id) => {
+      const entry = limits[key]
+      if (entry === null || typeof entry !== 'object') return
+      const cap = finite(entry.cap)
+      const used = finite(entry.used)
+      if (cap === undefined || cap <= 0 || used === undefined) return
+      windows.push({
+        id,
+        used: Math.max(0, used) / cap,
+        resetAt: instant(entry.resetAt),
+        exceeded: entry.exceeded === true,
+        // 额度点也算「上限」：卡片显示「已用 0.93 / 14 点」比只有百分比更有用。
+        limitTokens: Math.round(cap),
+        remainingTokens: Math.max(0, Math.round(cap - used)),
+      })
+    }
+    windowOf('fiveHour', '5h')
+    windowOf('weekly', '7d')
+    return windows
+  }
+
   let quotaCache = { at: 0, value: undefined, inFlight: undefined }
 
   const fetchOfficial = async () => {
-    const [kimiKey, goKey] = await Promise.all([resolveKey(KIMI_KEY_REFS), resolveKey(OPENCODE_GO_KEY_REFS)])
+    const [kimiKey, goKey, ccKey] = await Promise.all([
+      resolveKey(KIMI_KEY_REFS), resolveKey(OPENCODE_GO_KEY_REFS), resolveKey(COMMAND_CODE_KEY_REFS),
+    ])
     const providers = {}
     const reads = []
     if (kimiKey === undefined) {
@@ -1184,6 +1311,58 @@ export async function apply(ctx, config) {
           ? { status: 'ok', windows, fetchedAt: Date.now(), url: OPENCODE_GO_USAGE_URL }
           : { status: 'error', message: '官方接口返回了无法识别的内容', code: 'BAD_PAYLOAD', windows: [] }
       }))
+    }
+    if (ccKey === undefined) {
+      providers['command-code-goat'] = { status: 'no-key', windows: [] }
+    } else {
+      reads.push(readJson(COMMAND_CODE_CREDITS_URL, ccKey).then(async (result) => {
+        if (!result.ok) { providers['command-code-goat'] = { status: 'error', message: result.message, code: result.code, windows: [] }; return }
+        const windows = parseCommandCode(result.body)
+        // 套餐周期（月窗口的重置时刻 + 套餐名）是第二个端点；它失败不影响窗口数据。
+        const plan = await readJson(COMMAND_CODE_SUBSCRIPTION_URL, ccKey).then((sub) => {
+          if (!sub.ok) return undefined
+          const data = sub.body?.data ?? {}
+          const planId = typeof data.planId === 'string' ? data.planId : undefined
+          const periodEnd = instant(data.currentPeriodEnd)
+          return planId === undefined && periodEnd === undefined ? undefined : { planId, periodEnd, periodStart: instant(data.currentPeriodStart) }
+        })
+        if (plan?.periodEnd !== undefined) windows.push({ id: 'month', used: 0, resetAt: plan.periodEnd, exceeded: false })
+        providers['command-code-goat'] = windows.length > 0
+          ? { status: 'ok', windows, fetchedAt: Date.now(), url: COMMAND_CODE_CREDITS_URL, planId: plan?.planId }
+          : { status: 'error', message: '官方接口返回了无法识别的内容', code: 'BAD_PAYLOAD', windows: [] }
+      }))
+    }
+    await Promise.all(reads)
+    // 第三十五轮：配了声明式规则的供应商走通用路径——按 urls 逐个取回 body，
+    // 再交给 parseDeclaredQuota。这样新供应商只改 config.json，不动 index.js。
+    const declared = Object.entries(pluginConfig.providers ?? {})
+      .filter(([, entry]) => entry?.quotaRule !== null && typeof entry?.quotaRule === 'object')
+    for (const [providerId, entry] of declared) {
+      const rule = declareOf(providerId)
+      if (rule === undefined) continue
+        const keyRef = typeof rule.keyRef === 'string' ? [rule.keyRef] : COMMAND_CODE_KEY_REFS
+      reads.push((async () => {
+        const key = await resolveKey(keyRef)
+        if (key === undefined) { providers[providerId] = { status: 'no-key', windows: [] }; return }
+        const sources = {}
+        let firstUrl
+        let failure
+        await Promise.all(rule.urls.map((url) => readJson(url, key).then((result) => {
+          if (result.ok) { sources[url] = result.body; if (firstUrl === undefined) firstUrl = url; return }
+          if (failure === undefined) failure = result
+        })))
+        const windows = parseDeclaredQuota(rule, sources)
+        if (windows.length > 0) {
+          providers[providerId] = {
+            status: 'ok', windows, fetchedAt: Date.now(), url: firstUrl,
+            planId: typeof rule.planIdPath === 'string' ? pickPath(sources[firstUrl], rule.planIdPath) : undefined,
+          }
+          return
+        }
+        providers[providerId] = failure !== undefined
+          ? { status: 'error', message: failure.message, code: failure.code, windows: [] }
+          : { status: 'error', message: '声明式规则没有匹配到任何窗口', code: 'BAD_PAYLOAD', windows: [] }
+      })())
     }
     await Promise.all(reads)
     // A provider blip must not blank a card that already has numbers: carry
@@ -1282,18 +1461,21 @@ export async function apply(ctx, config) {
    * 不同步——官方刚重置成 0% 时，本机明细里还留着重置前的用量，看起来像「只累加不刷新」。
    * 现在按 [下一次重置 - 跨度, now) 统计（重置后那一小段自然从 0 开始），
    * 若 resetAt 已经过去则把周期向前滚到包含 now 的那一段。
+   *
+   * 34 轮：日历月用**日历月**而不是「往后推一个月」——把 12-31 推一个月会落到 01-31
+   * （Date 的月份溢出语义），周期就错位了。
    */
   const officialPeriodOf = (windowId, resetAt, now) => {
     if (!Number.isFinite(resetAt)) return undefined
     const stepOf = (time) => {
       if (windowId !== 'month') return time + (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
       const date = new Date(time)
-      return new Date(date.getFullYear(), date.getMonth() + 1, date.getDate()).getTime()
+      return new Date(date.getFullYear(), date.getMonth() + 1, 1).getTime()
     }
     const backOf = (time) => {
       if (windowId !== 'month') return time - (windowId === '5h' ? FIVE_HOURS : SEVEN_DAYS)
       const date = new Date(time)
-      return new Date(date.getFullYear(), date.getMonth() - 1, date.getDate()).getTime()
+      return new Date(date.getFullYear(), date.getMonth(), 1).getTime()
     }
     let start = backOf(resetAt)
     // 重置时刻可能已经过去：向前滚到包含 now 的那一段（上限保护，避免异常值死循环）。
@@ -1346,6 +1528,10 @@ export async function apply(ctx, config) {
         resetAt: official.resetAt,
         resetSource: official.resetAt !== undefined ? 'official-api' : 'unknown',
         exceeded: official.exceeded === true,
+        // 第三十四轮：官方给的「上限 / 剩余」绝对值也透传（Command Code 给的是额度点：
+        // 14 点 / 35 点），没有就不下发，前端照旧显示「官方」而不编造数量。
+        limitTokens: Number.isFinite(official.limitTokens) ? official.limitTokens : undefined,
+        remainingTokens: Number.isFinite(official.remainingTokens) ? official.remainingTokens : undefined,
         // 第十五轮：把数据来源的官方接口地址一并下发，前端在「官方 API」标记上悬浮可见。
         apiUrl: typeof officialEntry.url === 'string' && officialEntry.url !== '' ? officialEntry.url : undefined,
       }
@@ -1405,6 +1591,7 @@ export async function apply(ctx, config) {
   const PROVIDER_DISPLAY = {
     'kimi-coding': 'Kimi for Coding',
     'opencode-go': 'OpenCode Go',
+    'command-code-goat': 'Command Code',
   }
 
   const buildQuota = async () => {
@@ -1475,6 +1662,51 @@ export async function apply(ctx, config) {
           throw new Error(`无效的供应商名称：${providerId}`)
         }
         if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+        /**
+         * 第三十五轮：声明式额度规则归一化。
+         * 只保留认识的字段，URL 限 http(s)、去重、最多 MAX_PROBE_URLS 条；
+         * 窗口 id 限定 5h/7d/month，mode 必须在 QUOTA_MODES 内。
+         * 规则整体非法时**丢弃**（而不是报错）：一份坏配置不该让面板打不开。
+         */
+        let declaredRule
+        if (entry.quotaRule !== null && typeof entry.quotaRule === 'object' && !Array.isArray(entry.quotaRule)) {
+          const urls = [...new Set(
+            (Array.isArray(entry.quotaRule.urls) ? entry.quotaRule.urls : [])
+              .filter((url) => typeof url === 'string' && /^https?:\/\//i.test(url.trim()))
+              .map((url) => url.trim()),
+          )].slice(0, MAX_PROBE_URLS)
+          const ruleWindows = {}
+          const rawWindows = entry.quotaRule.windows
+          if (rawWindows !== null && typeof rawWindows === 'object' && !Array.isArray(rawWindows)) {
+            for (const [windowId, rule] of Object.entries(rawWindows)) {
+              if (!['5h', '7d', 'month'].includes(windowId)) continue
+              if (rule === null || typeof rule !== 'object') continue
+              const mode = QUOTA_MODES.includes(rule.mode) ? rule.mode : 'ratio'
+              const textField = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined)
+              const used = textField(rule.used)
+              const cap = mode === 'usedOverCap' ? textField(rule.cap) : undefined
+              if (used === undefined) continue
+              if (mode === 'usedOverCap' && cap === undefined) continue
+              ruleWindows[windowId] = {
+                mode,
+                used,
+                ...(cap !== undefined ? { cap } : {}),
+                ...(textField(rule.reset) !== undefined ? { reset: textField(rule.reset) } : {}),
+                ...(textField(rule.url) !== undefined ? { url: textField(rule.url) } : {}),
+              }
+            }
+          }
+          if (urls.length > 0 && Object.keys(ruleWindows).length > 0) {
+            declaredRule = {
+              urls,
+              windows: ruleWindows,
+              ...(typeof entry.quotaRule.keyRef === 'string' && entry.quotaRule.keyRef.trim() !== ''
+                ? { keyRef: entry.quotaRule.keyRef.trim() } : {}),
+              ...(typeof entry.quotaRule.planIdPath === 'string' && entry.quotaRule.planIdPath.trim() !== ''
+                ? { planIdPath: entry.quotaRule.planIdPath.trim() } : {}),
+            }
+          }
+        }
         const windows = entry.windows
         const kept = {}
         if (windows !== null && typeof windows === 'object' && !Array.isArray(windows)) {
@@ -1507,6 +1739,8 @@ export async function apply(ctx, config) {
         normalized.providers[providerId] = {
           ...(entry.hidden === true ? { hidden: true } : {}),
           windows: kept,
+          // 第三十五轮：声明式额度规则（探测得到的 URL 列表 + 字段映射）。
+          ...(declaredRule !== undefined ? { quotaRule: declaredRule } : {}),
         }
       }
     }
@@ -1526,6 +1760,89 @@ export async function apply(ctx, config) {
       }
     }
     return normalized
+  }
+
+  /**
+   * 第三十五轮：额度接口探测（只读 GET）。
+   *
+   * 目的：接新供应商时先在页面上看清「这个 URL 到底返回什么」，再决定字段映射。
+   * 安全约束：
+   *   - 只发 GET，绝不触发有副作用的端点（重置额度、开发票之类）；
+   *   - 只允许 http(s)，拒绝本机/内网地址（避免把 key 发到 localhost 或内网服务）；
+   *   - 响应体截断到 MAX_PROBE_BYTES，标记 truncated；
+   *   - key 从凭据库取，不出 Host。
+   */
+  const probeHandler = async (req, res) => {
+    const send = (status, payload) => {
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify(payload))
+    }
+    if (req.method !== 'POST') { send(405, { error: '只支持 POST' }); return }
+    let body
+    try {
+      const text = await new Promise((resolve, reject) => {
+        let size = 0
+        let acc = ''
+        req.on('data', (chunk) => {
+          size += chunk.length
+          if (size > 100_000) { reject(new Error('请求体过大')); req.destroy() }
+          acc += chunk
+        })
+        req.on('end', () => resolve(acc))
+        req.on('error', reject)
+      })
+      body = JSON.parse(text)
+    } catch (error) {
+      send(400, { error: String(error?.message ?? error) })
+      return
+    }
+    const url = typeof body?.url === 'string' ? body.url.trim() : ''
+    if (url === '') { send(400, { error: '缺少 url' }); return }
+    const guard = probeUrlAllowed(url)
+    if (guard !== undefined) { send(400, { error: guard }); return }
+    const keyRef = typeof body?.keyRef === 'string' && body.keyRef !== '' ? [body.keyRef] : COMMAND_CODE_KEY_REFS
+    const key = await resolveKey(keyRef)
+    if (key === undefined) { send(200, { url, keyRef, status: 0, error: '凭据库里没有这个 key，已跳过（不发送请求）' }); return }
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        redirect: 'follow',
+      })
+      const text = await response.text()
+      const truncated = text.length > MAX_PROBE_BYTES
+      send(200, {
+        url,
+        keyRef,
+        status: response.status,
+        ok: response.ok,
+        contentType: response.headers.get('content-type') ?? '',
+        truncated,
+        // 原样回前 N 字节：用户据此判断字段名，不做任何「智能猜测」。
+        body: text.slice(0, MAX_PROBE_BYTES),
+      })
+    } catch (error) {
+      const code = error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK'
+      send(200, { url, keyRef, status: 0, error: `${code}: ${String(error?.message ?? error)}` })
+    }
+  }
+
+  /** 只允许公网 http(s)；挡掉 localhost、私有网段与 file/其它协议。 */
+  const probeUrlAllowed = (raw) => {
+    let parsed
+    try {
+      parsed = new URL(raw)
+    } catch {
+      return 'URL 不合法'
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '只支持 http/https'
+    const host = parsed.hostname.toLowerCase()
+    if (host === 'localhost' || host === '::1' || host.endsWith('.localhost')) return '不允许探测本机地址'
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)) return '不允许探测内网地址'
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return '不允许探测内网地址'
+    if (host === '0.0.0.0') return '不允许探测本机地址'
+    return undefined
   }
 
   const configHandler = async (req, res) => {
@@ -1613,6 +1930,18 @@ export async function apply(ctx, config) {
       path: QUOTA_PATH,
       resource: async () => Response.json(await buildQuota()),
     }), 'usage-quota: quota route')
+    scope.effect(() => server.register({
+      kind: 'exact',
+      path: PROBE_PATH,
+      handler: (req, res) => {
+        probeHandler(req, res).catch((error) => {
+          try {
+            res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ error: String(error?.message ?? error) }))
+          } catch { /* socket already gone */ }
+        })
+      },
+    }), 'usage-quota: probe route')
     scope.effect(() => server.register({
       kind: 'exact',
       path: CONFIG_PATH,

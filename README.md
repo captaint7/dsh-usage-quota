@@ -216,6 +216,16 @@ DeepSeek Harness（DSH）插件：侧栏「**Token用量统计**」面板 + `/us
         选择器提到 `.uq-seg > button.uq-seg-on`，热力图 日/周 与饼图的维度切换现在都能看出选中。
       - **区间超限说明位置**：`所选区间超过 366 天…` 从标题行右侧移到**自定义区间「结束日期」
         输入框的右侧**（`.uq-heat-clamped`，随自定义行一起出现）。
+  37. **接入新供应商不再需要改代码**：卡片「配置」里新增**额度接口**小节——
+      填 URL（每行一个）→ 点「探测」→ 看返回的 JSON → 按字段路径配 `quotaRule` → 保存。
+      - Host 新增 `POST /usage-quota/api/probe`：只发 `GET`、带凭据库里的 key、响应截断 120 KB、
+        **拒绝本机/内网地址与非 http(s)**，key 不出 Host。
+      - Host 新增 `parseDeclaredQuota` + `pickPath` + 三种计算模式（`ratio` / `percent` /
+        `usedOverCap`），支持多端点；配了 `quotaRule` 的供应商自动走声明式路径。
+      - 实测：给 Command Code 配上等价的声明式规则，5h/7d 的比例、14/35 点上限、剩余与重置时刻
+        与内置解析**逐项一致**；清掉规则后内置路径照常工作。
+  38. **修复 `officialPeriodOf` 的日历月推算**：原用「加一个月」会把 12-31 推成 01-31（Date 的
+      月份溢出语义），导致官方月窗口的本机明细区间错位；改为对齐到月初。
 - **第七轮**（版本号不变。本轮为**纯客户端改动**——`client.js`、内嵌 zh/en 词典与 `locale/*.json`
   面板描述、`test/selfcheck.mjs`；**浏览器半由 HMR 热更新即时生效**。`index.js` / `ledger.js` 未改，
   热力图独立窗口参数 `hfrom` / `hto` 仍是第六轮 Host 字节：**没重启过 DSH 时第 2 条自动走客户端兜底
@@ -412,7 +422,36 @@ DeepSeek Harness（DSH）插件：侧栏「**Token用量统计**」面板 + `/us
 |---|---|---|---|
 | `kimi-coding`（Kimi for Coding） | **官方 API** `GET https://api.kimi.com/coding/v1/usages`（凭据库 `KIMI_CODING_API_KEY`，Bearer）→ `usages.limit_5h / limit_7d / limit_month_total` 的 `used_ratio` + `reset_time`；无 ratio 时回退 `limits[]` 的请求数口径 | 5h / 周 / 月（以接口返回为准） | **重置时刻取接口返回的 `reset_time` 绝对时间**，不自行推算 |
 | `opencode-go`（OpenCode Go） | **官方 API** `GET https://opencode.ai/zen/go/v1/usage`（凭据库 `OPENCODEGO_API_KEY`）→ `usage.{rolling,weekly,monthly}` 的 `percent` + `resetsAt` + `status` | 滚动 5h / 周 / 月（套餐口径三个独立上限） | 5h 为**滚动窗口**；重置时刻取接口返回的 `resetsAt` |
+| `command-code-goat`（Command Code） | **官方 API** `GET https://api.commandcode.ai/v1/billing/credits`（凭据库 `COMMAND_CODE_GOAT_API_KEY`，Bearer）→ `windowLimits.{fiveHour,weekly}` 的 `used / cap / resetAt`；套餐周期取 `/v1/billing/subscriptions` 的 `currentPeriodEnd` | 滚动 5h / 周 / 月（**额度点**口径，不是 token） | 比例 = `used / cap`；卡片上限显示**实际额度点**（如 `14 点（官方 API）`）；月窗口只有周期重置时刻，已用不在该接口内 |
 | 其它出现在本机日志里的供应商 | **无权威来源** → 显示本机推算用量，**上限显示「—（上限未知）」**，不编造数字 | 5h / 7d 滚动 + 自然月固定 | 本机推算：滚动窗口 = 窗口内最早请求 + 窗口长度（无请求显示「未开始」）；固定窗口 = 下个自然月 1 日 00:00（本机时区） |
+| **任意新供应商**（不改代码） | 卡片「配置」里的**额度接口**小节：填 URL → 点「探测」看响应 → 按 JSON 填字段路径，存成 `quotaRule` 即可 | 5h / 7d / 月任意组合 | 见下节「声明式额度规则」 |
+
+### 声明式额度规则（免改代码接入）
+
+在卡片「配置」里填写，保存后写进 `config.json` 的 `providers.<id>.quotaRule`：
+
+```json
+"quotaRule": {
+  "urls": ["https://api.example.com/v1/billing/credits"],
+  "keyRef": "EXAMPLE_API_KEY",
+  "windows": {
+    "5h": { "mode": "usedOverCap", "used": "windowLimits.fiveHour.used",
+            "cap": "windowLimits.fiveHour.cap", "reset": "windowLimits.fiveHour.resetAt" }
+  }
+}
+```
+
+- **字段路径**：点路径，支持数组下标（`a.b.0.c`）。
+- **三种模式**（覆盖目前见到的全部形态，不做表达式引擎）：
+  - `ratio`：字段本身就是 0~1 的比例（Kimi）
+  - `percent`：字段是 0~100 的百分比，内部除 100（OpenCode Go）
+  - `usedOverCap`：`used / cap`，并把 `cap` 作为上限、`cap-used` 作为剩余（Command Code 的额度点）
+- **多端点**：`urls` 填多个，窗口可用 `"url"` 指定取哪一个（如额度与套餐周期分属两个接口）。
+- **探测是只读的**：只发 `GET`，绝不触发有副作用的端点；响应体截断到 120 KB 并标记「已截断」；
+  key 从凭据库取，不出 Host。**挡掉本机与内网地址**（`localhost`、`127.*`、`10.*`、`192.168.*`、
+  `172.16-31.*`），非 `http(s)` 一律拒绝——避免把 key 发到错误的地方。
+
+> 配了 `quotaRule` 的供应商走声明式路径，内置解析不再介入；清掉这个键即回到内置行为。
 
 - 官方数据缓存 90 秒，后台每 5 分钟刷新；每次请求 20 秒超时，仅超时/网络错误重试一次（HTTP 错误状态不重试）；失败保留上一轮好数据并标注 `stale` 与失败原因。
 - 凭据只从 DSH 凭据库解析，**不出 Host**；浏览器只拿到解析后的窗口数字。

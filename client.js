@@ -48,6 +48,8 @@ window.__ModuleLoader__.load({
     const SNAPSHOT_URL = '/usage-quota/api/snapshot'
     const QUOTA_URL = '/usage-quota/api/quota'
     const CONFIG_URL = '/usage-quota/api/config'
+    /** 第三十五轮：额度接口探测（只读 GET），用于接入新供应商时先看响应结构。 */
+    const PROBE_URL = '/usage-quota/api/probe'
     /** 最近请求明细的按需路由（不进常规快照请求），支持 rlimit 取最新 N 条。 */
     const RECENT_URL = '/usage-quota/api/recent'
     /**
@@ -150,6 +152,7 @@ window.__ModuleLoader__.load({
       quotaTipMoreModels: '…还有 {n} 个模型',
       quotaTipEmptyModels: '该窗口内没有本机用量记录',
       limitOfficial: '100%（官方 API）',
+      limitOfficialNumber: '{n} 点（官方 API）',
       limitManual: '{n}（手工配置）',
       limitUnknown: '—（上限未知）',
       remainPercent: '{p}（官方）',
@@ -215,6 +218,20 @@ window.__ModuleLoader__.load({
       settingsClose: '收起',
       settingsCardVisible: '显示这张供应商卡片',
       settingsWindowVisible: '显示该窗口（取消勾选后官方数据也不显示）',
+      ruleHint: '额度接口（可选）：填 URL → 点探测 → 按返回的 JSON 填字段路径，即可接入内置未支持的供应商，无需改代码。探测只发 GET，并会用下方 key 的凭据。',
+      ruleUrls: '额度接口 URL（每行一个）',
+      ruleKeyRef: '凭据库中的 key 名（留空则用默认）',
+      ruleProbe: '探测',
+      ruleProbing: '探测中…',
+      ruleProbeFailed: '请求失败',
+      ruleProbeTruncated: '（已截断）',
+      ruleWindowEnabled: '用接口数据填充「{window}」',
+      ruleModeRatio: '已用比例（0~1）',
+      ruleModePercent: '百分比（0~100）',
+      ruleModeUsedOverCap: '已用 / 上限',
+      ruleFieldUsed: '已用字段路径，如 windowLimits.fiveHour.used',
+      ruleFieldCap: '上限字段路径',
+      ruleFieldReset: '重置时刻字段路径（可选）',
       editorSave: '保存这张卡片',
       editorClose: '收起',
       configNotLoaded: '配置尚未加载，请稍后再试',
@@ -384,6 +401,7 @@ window.__ModuleLoader__.load({
       quotaTipMoreModels: '…{n} more models',
       quotaTipEmptyModels: 'No local usage in this window',
       limitOfficial: '100% (official API)',
+      limitOfficialNumber: '{n} credits (official API)',
       limitManual: '{n} (manual)',
       limitUnknown: '— (limit unknown)',
       remainPercent: '{p} (official)',
@@ -448,6 +466,20 @@ window.__ModuleLoader__.load({
       settingsClose: 'Close',
       settingsCardVisible: 'Show this provider card',
       settingsWindowVisible: 'Show this window (official data is hidden too when unchecked)',
+      ruleHint: 'Quota endpoint (optional): enter URLs, probe, then map the JSON fields — this adds a provider the built-in list does not support without touching code. Probe only issues GET and uses the key below.',
+      ruleUrls: 'Quota endpoint URLs (one per line)',
+      ruleKeyRef: 'Credential key name (empty = default)',
+      ruleProbe: 'Probe',
+      ruleProbing: 'Probing…',
+      ruleProbeFailed: 'Request failed',
+      ruleProbeTruncated: '(truncated)',
+      ruleWindowEnabled: 'Populate "{window}" from the endpoint',
+      ruleModeRatio: 'Used ratio (0–1)',
+      ruleModePercent: 'Percent (0–100)',
+      ruleModeUsedOverCap: 'Used / cap',
+      ruleFieldUsed: 'Used field path, e.g. windowLimits.fiveHour.used',
+      ruleFieldCap: 'Cap field path',
+      ruleFieldReset: 'Reset field path (optional)',
       editorSave: 'Save this card',
       editorClose: 'Close',
       configNotLoaded: 'Configuration is not loaded yet; try again in a moment',
@@ -1008,6 +1040,15 @@ window.__ModuleLoader__.load({
         color: inherit; font: inherit; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .uq-filter-option:hover { background: var(--dsw-alias-bg-layer-2); }
       .uq-filter-option-active { font-weight: 600; color: var(--dsw-alias-label-primary); }
+      /* 第三十五轮：卡片配置里的「额度接口」小节（探测 + 字段映射）。 */
+      .uq-editor-rule { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--dsw-alias-border-l1); }
+      .uq-rule-urls { width: 100%; font-family: inherit; resize: vertical; }
+      .uq-probe-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+      .uq-probe { border: 1px solid var(--dsw-alias-border-l1); border-radius: 4px; padding: 4px 6px; }
+      .uq-probe-url { overflow-wrap: anywhere; }
+      .uq-probe-ok { color: var(--dsw-alias-state-success-primary); }
+      .uq-probe-bad { color: var(--dsw-alias-state-error-primary); }
+      .uq-probe-body { margin: 4px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 10px; color: var(--dsw-alias-label-secondary); }
       /* 第三十二轮：合并后的「用量明细」内部三个分区（列表 / 图表 / 热力图）。 */
       .uq-details-section + .uq-details-section { margin-top: 18px; }
       /* 第十轮：自定义起止输入框跟在按钮右侧，不再另起一行（窄屏仍由父级 flex-wrap 自然换行）。 */
@@ -1208,7 +1249,10 @@ window.__ModuleLoader__.load({
         parts.push(...modelLines())
         return parts.join('\n')
       }
-      const limitText = win.limitSource === 'official-api' ? t('limitOfficial')
+      // 第三十四轮：官方接口给了绝对上限时显示实际数量（Command Code 的「额度点」），
+      // 只给比例的老供应商仍回落到「100%（官方 API）」。
+      const limitText = win.limitSource === 'official-api'
+        ? (Number.isFinite(win.limitTokens) ? t('limitOfficialNumber', { n: fmtTokensCompact(win.limitTokens) }) : t('limitOfficial'))
         : win.limitSource === 'manual' ? t('limitManual', { n: fmtTokensCompact(win.limitTokens) })
         : t('limitUnknown')
       const limitTag = win.limitSource === 'official-api' ? h('span', { className: 'uq-tag uq-tag-api', title: apiTitle }, t('srcOfficial'))
@@ -3316,7 +3360,60 @@ window.__ModuleLoader__.load({
           hidden: win.hidden === true,
         }
       }
-      return { hidden: manual?.hidden === true, windows }
+      // 第三十五轮：声明式额度规则草稿（URL 多行文本 + 每窗口 mode/used/cap/reset）。
+      const rule = manual?.quotaRule
+      const ruleWindows = {}
+      for (const winId of ['5h', '7d', 'month']) {
+        const entry = rule?.windows?.[winId]
+        ruleWindows[winId] = {
+          enabled: entry !== undefined,
+          mode: entry?.mode ?? 'ratio',
+          used: entry?.used ?? '',
+          cap: entry?.cap ?? '',
+          reset: entry?.reset ?? '',
+        }
+      }
+      return {
+        hidden: manual?.hidden === true,
+        windows,
+        urlsText: Array.isArray(rule?.urls) ? rule.urls.join('\n') : '',
+        keyRef: typeof rule?.keyRef === 'string' ? rule.keyRef : '',
+        ruleWindows,
+      }
+    }
+
+    /** 规则草稿 → 保存用的 quotaRule（没有 URL 或没有任何窗口时返回 undefined）。 */
+    const quotaRuleOf = (draft) => {
+      const urls = String(draft.urlsText ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '')
+      const windows = {}
+      for (const [winId, entry] of Object.entries(draft.ruleWindows ?? {})) {
+        if (entry.enabled !== true) continue
+        if (String(entry.used ?? '').trim() === '') continue
+        if (entry.mode === 'usedOverCap' && String(entry.cap ?? '').trim() === '') continue
+        windows[winId] = {
+          mode: entry.mode,
+          used: String(entry.used).trim(),
+          ...(entry.mode === 'usedOverCap' ? { cap: String(entry.cap).trim() } : {}),
+          ...(String(entry.reset ?? '').trim() !== '' ? { reset: String(entry.reset).trim() } : {}),
+        }
+      }
+      if (urls.length === 0 || Object.keys(windows).length === 0) return undefined
+      return {
+        urls,
+        windows,
+        ...(String(draft.keyRef ?? '').trim() !== '' ? { keyRef: String(draft.keyRef).trim() } : {}),
+      }
+    }
+
+    /** 探测一个 URL：Host 侧只发 GET、带凭据库里对应的 key、响应体截断后原样返回。 */
+    const probeUrl = async (url, keyRef) => {
+      const response = await fetch(PROBE_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ url, keyRef }),
+      })
+      if (!response.ok) throw new Error('HTTP ' + response.status)
+      return response.json()
     }
 
     /**
@@ -3327,11 +3424,36 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(() => providerDraftOf(manual))
       const [saving, setSaving] = useState('')
       const [limitError, setLimitError] = useState('')
+      /** 第三十五轮：探测结果（按 URL 顺序展示状态码 + 原始片段）。 */
+      const [probes, setProbes] = useState([])
+      const [probing, setProbing] = useState(false)
       const setWindow = (winId, field, value) => {
         setDraft((prev) => ({
           ...prev,
           windows: { ...prev.windows, [winId]: { ...prev.windows[winId], [field]: value } },
         }))
+      }
+      const setRuleWindow = (winId, field, value) => {
+        setDraft((prev) => ({
+          ...prev,
+          ruleWindows: { ...prev.ruleWindows, [winId]: { ...prev.ruleWindows[winId], [field]: value } },
+        }))
+      }
+      /** 探一遍 urlsText 里的每个地址：串行，避免同时打爆对方接口。 */
+      const runProbe = async () => {
+        const urls = String(draft.urlsText ?? '').split('\n').map((line) => line.trim()).filter((line) => line !== '')
+        if (urls.length === 0) return
+        setProbing(true)
+        const results = []
+        for (const url of urls) {
+          try {
+            results.push(await probeUrl(url, String(draft.keyRef ?? '').trim()))
+          } catch (error) {
+            results.push({ url, status: 0, error: String(error?.message ?? error) })
+          }
+          setProbes([...results])
+        }
+        setProbing(false)
       }
       const submit = async () => {
         // 提交前先校验：非数字上限会被 Host 当成 null 静默丢弃（DEF-11）。
@@ -3362,7 +3484,12 @@ window.__ModuleLoader__.load({
         setLimitError('')
         setSaving('…')
         try {
-          await onSave({ ...(draft.hidden ? { hidden: true } : {}), windows })
+          await onSave({
+            ...(draft.hidden ? { hidden: true } : {}),
+            windows,
+            // 第三十五轮：声明式规则（没有填就不写这个键，保持旧配置形状）。
+            ...(quotaRuleOf(draft) !== undefined ? { quotaRule: quotaRuleOf(draft) } : {}),
+          })
           setSaving('ok')
         } catch (error) {
           setSaving(String(error?.message ?? error))
@@ -3403,6 +3530,72 @@ window.__ModuleLoader__.load({
               onChange: (event) => setWindow(winId, 'hidden', !event.target.checked),
             }),
             ' ', t('settingsWindowVisible')))),
+        /**
+         * 第三十五轮：额度接口 + 声明式字段映射。
+         * 有了它，接一家新供应商不用改 index.js：填 URL、点探测、照响应填字段路径即可。
+         */
+        h('div', { className: 'uq-editor-rule' },
+          h('p', { className: 'uq-note' }, t('ruleHint')),
+          h('div', { className: 'uq-field' },
+            h('span', null, t('ruleUrls')),
+            h('textarea', {
+              className: 'uq-input uq-rule-urls', rows: 3, placeholder: 'https://api.example.com/v1/billing/credits',
+              value: draft.urlsText,
+              onChange: (event) => setDraft((prev) => ({ ...prev, urlsText: event.target.value })),
+            })),
+          h('div', { className: 'uq-field' },
+            h('span', null, t('ruleKeyRef')),
+            h('input', {
+              className: 'uq-input', placeholder: 'COMMAND_CODE_GOAT_API_KEY',
+              value: draft.keyRef,
+              onChange: (event) => setDraft((prev) => ({ ...prev, keyRef: event.target.value })),
+            })),
+          h('div', { className: 'uq-editor-actions' },
+            h('button', {
+              className: 'uq-btn', disabled: probing, 'aria-busy': probing,
+              onClick: () => { void runProbe() },
+            }, probing ? t('ruleProbing') : t('ruleProbe'))),
+          probes.length > 0 && h('div', { className: 'uq-probe-list', role: 'list' },
+            probes.map((probe, index) => h('details', { className: 'uq-probe', key: index, role: 'listitem' },
+              h('summary', null,
+                h('span', { className: 'uq-probe-url' }, probe.url),
+                ' ',
+                h('b', { className: probe.ok ? 'uq-probe-ok' : 'uq-probe-bad' },
+                  probe.error !== undefined ? t('ruleProbeFailed') : 'HTTP ' + probe.status),
+                probe.truncated === true && h('span', { className: 'uq-dim' }, ' ' + t('ruleProbeTruncated'))),
+              h('pre', { className: 'uq-probe-body' }, probe.error !== undefined ? String(probe.error) : String(probe.body ?? '')))))),
+          ['5h', '7d', 'month'].map((winId) => h('div', { className: 'uq-editor-window', key: 'rule-' + winId },
+            h('label', { className: 'uq-note', style: { display: 'block', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: draft.ruleWindows[winId].enabled === true,
+                onChange: (event) => setRuleWindow(winId, 'enabled', event.target.checked),
+              }),
+              ' ', t('ruleWindowEnabled', { window: t(WINDOW_LABEL_KEYS[winId]) })),
+            draft.ruleWindows[winId].enabled === true && h('div', { className: 'uq-field' },
+              h('select', {
+                className: 'uq-input',
+                value: draft.ruleWindows[winId].mode,
+                onChange: (event) => setRuleWindow(winId, 'mode', event.target.value),
+              },
+                h('option', { value: 'ratio' }, t('ruleModeRatio')),
+                h('option', { value: 'percent' }, t('ruleModePercent')),
+                h('option', { value: 'usedOverCap' }, t('ruleModeUsedOverCap'))),
+              h('input', {
+                className: 'uq-input', placeholder: t('ruleFieldUsed'),
+                value: draft.ruleWindows[winId].used,
+                onChange: (event) => setRuleWindow(winId, 'used', event.target.value),
+              }),
+              draft.ruleWindows[winId].mode === 'usedOverCap' && h('input', {
+                className: 'uq-input', placeholder: t('ruleFieldCap'),
+                value: draft.ruleWindows[winId].cap,
+                onChange: (event) => setRuleWindow(winId, 'cap', event.target.value),
+              }),
+              h('input', {
+                className: 'uq-input', placeholder: t('ruleFieldReset'),
+                value: draft.ruleWindows[winId].reset,
+                onChange: (event) => setRuleWindow(winId, 'reset', event.target.value),
+              })))),
         h('div', { className: 'uq-editor-actions' },
           h('button', { className: 'uq-btn uq-btn-primary', onClick: submit }, t('editorSave')),
           h('button', { className: 'uq-btn', onClick: onClose }, t('editorClose')),
